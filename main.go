@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
@@ -13,6 +15,10 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/joho/godotenv"
+	"github.com/microcosm-cc/bluemonday"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/extension"
+	"google.golang.org/genai"
 )
 
 type User struct {
@@ -21,20 +27,34 @@ type User struct {
 	Email string `json:"email"`
 }
 
+// Markdown -> 安全なHTML に変換するヘルパー関数
+var (
+	mdParser = goldmark.New(
+		goldmark.WithExtensions(extension.GFM), // テーブルや取り消し線などのGitHub拡張に対応
+	)
+	htmlPolicy = bluemonday.UGCPolicy() // XSS対策（安全なHTMLタグのみ許可）
+)
+
+func renderSafeHTML(markdownText string) string {
+	var buf bytes.Buffer
+	if err := mdParser.Convert([]byte(markdownText), &buf); err != nil {
+		return htmlPolicy.Sanitize(markdownText)
+	}
+	return htmlPolicy.Sanitize(buf.String())
+}
+
+func enableCORS(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+}
+
 func main() {
-	// .env ファイルの読み込み（ローカル実行用）
 	_ = godotenv.Overload()
 
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
-	}
-
-	// CORS ヘッダー設定関数
-	enableCORS := func(w http.ResponseWriter) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 	}
 
 	// ① Health Check 用
@@ -43,7 +63,7 @@ func main() {
 		w.Write([]byte("Hello from Go Backend!"))
 	})
 
-	// ② Cloud SQL の users テーブル取得用
+	// ② Cloud SQL の users テーブル直接取得用
 	http.HandleFunc("/users", func(w http.ResponseWriter, r *http.Request) {
 		enableCORS(w)
 		if r.Method == "OPTIONS" {
@@ -82,10 +102,136 @@ func main() {
 		json.NewEncoder(w).Encode(users)
 	})
 
+	// ③ Gemini API + Function Calling テスト用
+	http.HandleFunc("/ai/users", handleAIUsers)
+
 	log.Printf("Server running on port %s...", port)
 	if err := http.ListenAndServe(":"+port, nil); err != nil {
 		log.Fatalf("Server failed to start: %v", err)
 	}
+}
+
+// Gemini Function Calling ハンドラー
+func handleAIUsers(w http.ResponseWriter, r *http.Request) {
+	enableCORS(w)
+	if r.Method == "OPTIONS" {
+		return
+	}
+
+	apiKey := os.Getenv("GEMINI_API_KEY")
+	if apiKey == "" {
+		http.Error(w, "GEMINI_API_KEY is not set", http.StatusInternalServerError)
+		return
+	}
+
+	ctx := context.Background()
+	client, err := genai.NewClient(ctx, &genai.ClientConfig{
+		APIKey:  apiKey,
+		Backend: genai.BackendGeminiAPI,
+	})
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Gemini Client Error: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	config := &genai.GenerateContentConfig{
+		SystemInstruction: genai.NewContentFromText(
+			"あなたはユーザー管理アシスタントです。アクセスできるデータベース情報は users テーブル（ID, Name, Email）のみです。他のテーブルへの権限はありません。",
+			genai.RoleUser,
+		),
+		Tools: []*genai.Tool{
+			{
+				FunctionDeclarations: []*genai.FunctionDeclaration{
+					{
+						Name:        "getUsers",
+						Description: "登録されているユーザーの一覧（ID, Name, Email）を取得します。他の情報は取得できません。",
+						Parameters: &genai.Schema{
+							Type: genai.TypeObject,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	prompt := r.URL.Query().Get("q")
+	if prompt == "" {
+		prompt = "登録されているユーザーの一覧と、それぞれのメールアドレスを分かりやすく教えてください。"
+	}
+
+	modelName := "gemini-3.5-flash-lite"
+	contents := []*genai.Content{
+		genai.NewContentFromText(prompt, genai.RoleUser),
+	}
+
+	// ① Gemini へ初期送信
+	resp, err := client.Models.GenerateContent(ctx, modelName, contents, config)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Gemini GenerateContent Error: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// ② FunctionCall の判定
+	if len(resp.Candidates) > 0 && resp.Candidates[0].Content != nil {
+		for _, part := range resp.Candidates[0].Content.Parts {
+			if part.FunctionCall != nil && part.FunctionCall.Name == "getUsers" {
+				db, err := connectDB()
+				if err != nil {
+					http.Error(w, fmt.Sprintf("DB Error: %v", err), http.StatusInternalServerError)
+					return
+				}
+				defer db.Close()
+
+				rows, err := db.Query("SELECT id, name, email FROM users")
+				if err != nil {
+					http.Error(w, fmt.Sprintf("Query Error: %v", err), http.StatusInternalServerError)
+					return
+				}
+				defer rows.Close()
+
+				var users []User
+				for rows.Next() {
+					var u User
+					if err := rows.Scan(&u.ID, &u.Name, &u.Email); err != nil {
+						break
+					}
+					users = append(users, u)
+				}
+				if users == nil {
+					users = []User{}
+				}
+
+				contents = append(contents, resp.Candidates[0].Content)
+				contents = append(contents, genai.NewContentFromFunctionResponse(
+					"getUsers",
+					map[string]any{"users": users},
+					genai.RoleUser,
+				))
+
+				finalResp, err := client.Models.GenerateContent(ctx, modelName, contents, config)
+				if err != nil {
+					http.Error(w, fmt.Sprintf("Gemini FunctionResponse Error: %v", err), http.StatusInternalServerError)
+					return
+				}
+
+				rawMD := finalResp.Text()
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(map[string]string{
+					"ai_response": rawMD,
+					"ai_html":     renderSafeHTML(rawMD),
+				})
+				return
+			}
+		}
+	}
+
+	// ツール呼び出しがなかった場合
+	rawMD := resp.Text()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{
+		"ai_response": rawMD,
+		"ai_html":     renderSafeHTML(rawMD),
+	})
 }
 
 // DB接続処理
@@ -102,11 +248,9 @@ func connectDB() (*sql.DB, error) {
 	cfg.AllowNativePasswords = true
 
 	if strings.HasPrefix(host, "unix(") && strings.HasSuffix(host, ")") {
-		// Cloud Run 等での UNIX ソケット接続用（ソケット自体が暗号化経路のためTLS不要）
 		cfg.Net = "unix"
 		cfg.Addr = strings.TrimSuffix(strings.TrimPrefix(host, "unix("), ")")
 	} else {
-		// ローカルからの TCP 接続用（SSL証明書を読み込んで暗号化通信を有効化）
 		if err := registerCloudSQLTLS(); err != nil {
 			return nil, fmt.Errorf("TLS setup failed: %w", err)
 		}
@@ -121,7 +265,7 @@ func connectDB() (*sql.DB, error) {
 	return sql.Open("mysql", cfg.FormatDSN())
 }
 
-// 同じディレクトリの PEM ファイルを読み込んで TLS 設定を登録
+// PEM ファイルを読み込んで TLS 設定を登録
 func registerCloudSQLTLS() error {
 	rootCertPool := x509.NewCertPool()
 	pem, err := os.ReadFile("certs/server-ca.pem")
@@ -142,6 +286,6 @@ func registerCloudSQLTLS() error {
 	return mysql.RegisterTLSConfig("custom", &tls.Config{
 		RootCAs:            rootCertPool,
 		Certificates:       clientCert,
-		InsecureSkipVerify: true, // Cloud SQL はIP直接続のためホスト名検証をスキップ（CA検証は有効）
+		InsecureSkipVerify: true,
 	})
 }
