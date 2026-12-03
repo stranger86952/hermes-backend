@@ -1,0 +1,94 @@
+// File: internal/model/errors.go
+package model
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+)
+
+const (
+	ErrCodeInvalidRequest      = "INVALID_REQUEST"
+	ErrCodeValidationError     = "VALIDATION_ERROR"
+	ErrCodeInvalidFileType     = "INVALID_FILE_TYPE"
+	ErrCodeFileTooLarge        = "FILE_TOO_LARGE"
+	ErrCodeUnauthorized        = "UNAUTHORIZED"
+	ErrCodeInvalidCredentials  = "INVALID_CREDENTIALS"
+	ErrCodeForbidden           = "FORBIDDEN"
+	ErrCodeNotFound            = "NOT_FOUND"
+	ErrCodeUserNotFound        = "USER_NOT_FOUND"
+	ErrCodeMethodNotAllowed    = "METHOD_NOT_ALLOWED"
+	ErrCodeConflict            = "CONFLICT"
+	ErrCodeEmailAlreadyExists  = "EMAIL_ALREADY_EXISTS"
+	ErrCodeInternalServerError = "INTERNAL_SERVER_ERROR"
+)
+
+// ErrorResponse は AGENTS.md 準拠の統一エラーレスポンス形式。
+type ErrorResponse struct {
+	Error ErrorBody `json:"error"`
+}
+
+type ErrorBody struct {
+	Code    string         `json:"code"`
+	Message string         `json:"message"`
+	Details map[string]any `json:"details"`
+}
+
+// AppError は HTTP ステータスコードとエラーコードを持つアプリケーションエラー。
+type AppError struct {
+	StatusCode int
+	Code       string
+	Message    string
+	Details    map[string]any
+	Err        error
+}
+
+func (e *AppError) Error() string {
+	if e.Err != nil {
+		return e.Code + ": " + e.Message + " (" + e.Err.Error() + ")"
+	}
+	return e.Code + ": " + e.Message
+}
+
+func (e *AppError) Unwrap() error {
+	return e.Err
+}
+
+func NewAppError(statusCode int, code, message string, details map[string]any) *AppError {
+	if details == nil {
+		details = map[string]any{}
+	}
+	return &AppError{
+		StatusCode: statusCode,
+		Code:       code,
+		Message:    message,
+		Details:    details,
+	}
+}
+
+func WrapInternalError(err error) *AppError {
+	return &AppError{
+		StatusCode: http.StatusInternalServerError,
+		Code:       ErrCodeInternalServerError,
+		Message:    "サーバー内部でエラーが発生しました。",
+		Details:    map[string]any{},
+		Err:        err,
+	}
+}
+
+// Optional は PATCH などの部分更新において「未指定」「null」「値あり」を厳密に区別する型。
+type Optional[T any] struct {
+	Set   bool
+	Null  bool
+	Value T
+}
+
+func (o *Optional[T]) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		o.Null = true
+		return nil
+	}
+	o.Null = false
+	return json.Unmarshal(data, &o.Value)
+}

@@ -1,53 +1,30 @@
+// File: main.go
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/go-sql-driver/mysql"
 	"github.com/joho/godotenv"
-	"github.com/microcosm-cc/bluemonday"
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/extension"
-	"google.golang.org/genai"
+
+	"github.com/stranger86952/hermes-backend/internal/handler"
+	"github.com/stranger86952/hermes-backend/internal/middleware"
+	"github.com/stranger86952/hermes-backend/internal/repository"
+	"github.com/stranger86952/hermes-backend/internal/service"
 )
-
-type User struct {
-	ID    int    `json:"id"`
-	Name  string `json:"name"`
-	Email string `json:"email"`
-}
-
-// Markdown -> 安全なHTML に変換するヘルパー関数
-var (
-	mdParser = goldmark.New(
-		goldmark.WithExtensions(extension.GFM), // テーブルや取り消し線などのGitHub拡張に対応
-	)
-	htmlPolicy = bluemonday.UGCPolicy() // XSS対策（安全なHTMLタグのみ許可）
-)
-
-func renderSafeHTML(markdownText string) string {
-	var buf bytes.Buffer
-	if err := mdParser.Convert([]byte(markdownText), &buf); err != nil {
-		return htmlPolicy.Sanitize(markdownText)
-	}
-	return htmlPolicy.Sanitize(buf.String())
-}
-
-func enableCORS(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-}
 
 func main() {
 	_ = godotenv.Overload()
@@ -57,184 +34,141 @@ func main() {
 		port = "8080"
 	}
 
-	// ① Health Check 用
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		enableCORS(w)
-		w.Write([]byte("Hello from Go Backend!"))
-	})
+	ctx := context.Background()
 
-	// ② Cloud SQL の users テーブル直接取得用
-	http.HandleFunc("/users", func(w http.ResponseWriter, r *http.Request) {
-		enableCORS(w)
-		if r.Method == "OPTIONS" {
-			return
-		}
+	// DB 接続プール初期化（既存設定を維持しつつ UTC / ParseTime を有効化）
+	db, err := connectDB()
+	if err != nil {
+		log.Fatalf("DB Connection Error: %v", err)
+	}
+	defer db.Close()
 
-		db, err := connectDB()
+	db.SetMaxOpenConns(25)
+	db.SetMaxIdleConns(10)
+	db.SetConnMaxLifetime(5 * time.Minute)
+
+	pingCtx, cancelPing := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelPing()
+	if err := db.PingContext(pingCtx); err != nil {
+		log.Fatalf("DB Ping Error: %v", err)
+	}
+
+	// 認証ミドルウェア初期化
+	authMW, err := middleware.NewAuthMiddlewareFromEnv()
+	if err != nil {
+		log.Fatalf("Auth Middleware Setup Error: %v", err)
+	}
+
+	// 画像ストレージ初期化（GCS_BUCKET_NAME 有無で切替）
+	var (
+		imageStorage repository.ImageStorage
+		localStorage *repository.LocalImageStorage
+		gcsStorage   *repository.GCSImageStorage
+	)
+	if bucket := strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")); bucket != "" {
+		gcsStorage, err = repository.NewGCSImageStorage(
+			ctx,
+			bucket,
+			os.Getenv("GCS_OBJECT_PREFIX"),
+			os.Getenv("GCS_PUBLIC_BASE_URL"),
+		)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("DB Connection Error: %v", err), http.StatusInternalServerError)
-			return
+			log.Fatalf("GCS Storage Setup Error: %v", err)
 		}
-		defer db.Close()
-
-		rows, err := db.Query("SELECT id, name, email FROM users")
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Query Error: %v", err), http.StatusInternalServerError)
-			return
-		}
-		defer rows.Close()
-
-		var users []User
-		for rows.Next() {
-			var u User
-			if err := rows.Scan(&u.ID, &u.Name, &u.Email); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
+		defer func() {
+			if closeErr := gcsStorage.Close(); closeErr != nil {
+				log.Printf("GCS Client Close Error: %v", closeErr)
 			}
-			users = append(users, u)
+		}()
+		imageStorage = gcsStorage
+		log.Printf("ImageStorage: GCS (bucket=%s)", bucket)
+	} else {
+		uploadDir := strings.TrimSpace(os.Getenv("LOCAL_UPLOAD_DIR"))
+		if uploadDir == "" {
+			uploadDir = "./uploads"
 		}
-
-		if users == nil {
-			users = []User{}
+		localStorage, err = repository.NewLocalImageStorage(uploadDir, "/api/v1/uploads/files")
+		if err != nil {
+			log.Fatalf("Local Storage Setup Error: %v", err)
 		}
+		imageStorage = localStorage
+		log.Printf("ImageStorage: Local (%s)", uploadDir)
+	}
 
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(users)
+	// DI: Repository -> Service -> Handler
+	categoryRepo := repository.NewCategoryRepository(db)
+	userRepo := repository.NewUserRepository(db)
+
+	categoryService := service.NewCategoryService(categoryRepo)
+	authService := service.NewAuthService(userRepo)
+	userService := service.NewUserService(userRepo)
+	uploadService := service.NewUploadService(imageStorage)
+
+	categoryHandler := handler.NewCategoryHandler(categoryService)
+	authHandler := handler.NewAuthHandler(authService, authMW)
+	userHandler := handler.NewUserHandler(userService)
+	uploadHandler := handler.NewUploadHandler(uploadService, localStorage)
+
+	// ルーター構成
+	r := chi.NewRouter()
+	r.Use(middleware.Recoverer)
+	r.Use(middleware.NewCORSFromEnv())
+	r.NotFound(middleware.NotFoundHandler)
+	r.MethodNotAllowed(middleware.MethodNotAllowedHandler)
+
+	// 既存ヘルスチェック維持
+	r.Get("/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("Hello from Go Backend!"))
 	})
 
-	// ③ Gemini API + Function Calling テスト用
-	http.HandleFunc("/ai/users", handleAIUsers)
+	// Phase 0〜1 API (/api/v1)
+	r.Route("/api/v1", func(r chi.Router) {
+		// 認証不要エンドポイント
+		r.Get("/categories", categoryHandler.List)
+		r.Post("/auth/signup", authHandler.Signup)
+		r.Post("/auth/login", authHandler.Login)
+		r.Get("/users/{userId}", userHandler.GetPublicUser)
+		r.Get("/uploads/files/{filename}", uploadHandler.ServeLocalFile)
+
+		// 認証必須エンドポイント
+		r.Group(func(r chi.Router) {
+			r.Use(authMW.RequireAuth)
+			r.Post("/auth/logout", authHandler.Logout)
+			r.Get("/me", userHandler.GetMe)
+			r.Patch("/me/profile", userHandler.UpdateMyProfile)
+			r.Post("/uploads/images", uploadHandler.UploadImage)
+		})
+	})
+
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	// Graceful Shutdown
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		<-sigCh
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("Server shutdown error: %v", err)
+		}
+	}()
 
 	log.Printf("Server running on port %s...", port)
-	if err := http.ListenAndServe(":"+port, nil); err != nil {
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("Server failed to start: %v", err)
 	}
 }
 
-// Gemini Function Calling ハンドラー
-func handleAIUsers(w http.ResponseWriter, r *http.Request) {
-	enableCORS(w)
-	if r.Method == "OPTIONS" {
-		return
-	}
-
-	apiKey := os.Getenv("GEMINI_API_KEY")
-	if apiKey == "" {
-		http.Error(w, "GEMINI_API_KEY is not set", http.StatusInternalServerError)
-		return
-	}
-
-	ctx := context.Background()
-	client, err := genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey:  apiKey,
-		Backend: genai.BackendGeminiAPI,
-	})
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Gemini Client Error: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	config := &genai.GenerateContentConfig{
-		SystemInstruction: genai.NewContentFromText(
-			"あなたはユーザー管理アシスタントです。アクセスできるデータベース情報は users テーブル（ID, Name, Email）のみです。他のテーブルへの権限はありません。",
-			genai.RoleUser,
-		),
-		Tools: []*genai.Tool{
-			{
-				FunctionDeclarations: []*genai.FunctionDeclaration{
-					{
-						Name:        "getUsers",
-						Description: "登録されているユーザーの一覧（ID, Name, Email）を取得します。他の情報は取得できません。",
-						Parameters: &genai.Schema{
-							Type: genai.TypeObject,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	prompt := r.URL.Query().Get("q")
-	if prompt == "" {
-		prompt = "登録されているユーザーの一覧と、それぞれのメールアドレスを分かりやすく教えてください。"
-	}
-
-	modelName := "gemini-3.5-flash-lite"
-	contents := []*genai.Content{
-		genai.NewContentFromText(prompt, genai.RoleUser),
-	}
-
-	// ① Gemini へ初期送信
-	resp, err := client.Models.GenerateContent(ctx, modelName, contents, config)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Gemini GenerateContent Error: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	// ② FunctionCall の判定
-	if len(resp.Candidates) > 0 && resp.Candidates[0].Content != nil {
-		for _, part := range resp.Candidates[0].Content.Parts {
-			if part.FunctionCall != nil && part.FunctionCall.Name == "getUsers" {
-				db, err := connectDB()
-				if err != nil {
-					http.Error(w, fmt.Sprintf("DB Error: %v", err), http.StatusInternalServerError)
-					return
-				}
-				defer db.Close()
-
-				rows, err := db.Query("SELECT id, name, email FROM users")
-				if err != nil {
-					http.Error(w, fmt.Sprintf("Query Error: %v", err), http.StatusInternalServerError)
-					return
-				}
-				defer rows.Close()
-
-				var users []User
-				for rows.Next() {
-					var u User
-					if err := rows.Scan(&u.ID, &u.Name, &u.Email); err != nil {
-						break
-					}
-					users = append(users, u)
-				}
-				if users == nil {
-					users = []User{}
-				}
-
-				contents = append(contents, resp.Candidates[0].Content)
-				contents = append(contents, genai.NewContentFromFunctionResponse(
-					"getUsers",
-					map[string]any{"users": users},
-					genai.RoleUser,
-				))
-
-				finalResp, err := client.Models.GenerateContent(ctx, modelName, contents, config)
-				if err != nil {
-					http.Error(w, fmt.Sprintf("Gemini FunctionResponse Error: %v", err), http.StatusInternalServerError)
-					return
-				}
-
-				rawMD := finalResp.Text()
-				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]string{
-					"ai_response": rawMD,
-					"ai_html":     renderSafeHTML(rawMD),
-				})
-				return
-			}
-		}
-	}
-
-	// ツール呼び出しがなかった場合
-	rawMD := resp.Text()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
-		"ai_response": rawMD,
-		"ai_html":     renderSafeHTML(rawMD),
-	})
-}
-
-// DB接続処理
+// DB接続処理（既存 Cloud SQL / ローカル接続設定を維持し、UTC + ParseTime を追加）
 func connectDB() (*sql.DB, error) {
 	user := os.Getenv("MYSQL_USER")
 	pwd := os.Getenv("MYSQL_PWD")
@@ -246,20 +180,31 @@ func connectDB() (*sql.DB, error) {
 	cfg.Passwd = pwd
 	cfg.DBName = dbname
 	cfg.AllowNativePasswords = true
+	cfg.ParseTime = true
+	cfg.Loc = time.UTC
+	cfg.Params = map[string]string{
+		"time_zone": "'+00:00'",
+		"charset":   "utf8mb4",
+	}
 
 	if strings.HasPrefix(host, "unix(") && strings.HasSuffix(host, ")") {
 		cfg.Net = "unix"
 		cfg.Addr = strings.TrimSuffix(strings.TrimPrefix(host, "unix("), ")")
 	} else {
-		if err := registerCloudSQLTLS(); err != nil {
-			return nil, fmt.Errorf("TLS setup failed: %w", err)
-		}
 		cfg.Net = "tcp"
 		if host != "" && !strings.Contains(host, ":") {
 			host = host + ":3306"
 		}
 		cfg.Addr = host
-		cfg.TLSConfig = "custom"
+
+		// デフォルトは既存通り certs/*.pem を使った Cloud SQL TLS 接続。
+		// ローカル Docker MySQL 等で証明書を使わない場合のみ MYSQL_DISABLE_TLS=true で無効化可能。
+		if !strings.EqualFold(strings.TrimSpace(os.Getenv("MYSQL_DISABLE_TLS")), "true") {
+			if err := registerCloudSQLTLS(); err != nil {
+				return nil, fmt.Errorf("TLS setup failed: %w", err)
+			}
+			cfg.TLSConfig = "custom"
+		}
 	}
 
 	return sql.Open("mysql", cfg.FormatDSN())
