@@ -6,231 +6,306 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/go-sql-driver/mysql"
 	"github.com/joho/godotenv"
 
 	"github.com/stranger86952/hermes-backend/internal/handler"
 	"github.com/stranger86952/hermes-backend/internal/middleware"
+	"github.com/stranger86952/hermes-backend/internal/model"
 	"github.com/stranger86952/hermes-backend/internal/repository"
 	"github.com/stranger86952/hermes-backend/internal/service"
 )
 
-func main() {
-	_ = godotenv.Overload()
+var db *sql.DB
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
+// File: main.go
+func getEnvFirst(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func initDB() error {
+	dbUser := getEnvFirst("MYSQL_USER", "DB_USER")
+	dbPass := getEnvFirst("MYSQL_PWD", "DB_PASS", "MYSQL_PASSWORD")
+	dbName := getEnvFirst("MYSQL_DATABASE", "DB_NAME")
+	instanceConnectionName := getEnvFirst("INSTANCE_CONNECTION_NAME")
+	dbHost := getEnvFirst("MYSQL_HOST", "DB_HOST")
+	dbPort := getEnvFirst("MYSQL_PORT", "DB_PORT")
+	if dbPort == "" {
+		dbPort = "3306"
 	}
 
-	ctx := context.Background()
+	cfg := mysql.NewConfig()
+	cfg.User = dbUser
+	cfg.Passwd = dbPass
+	cfg.DBName = dbName
+	cfg.ParseTime = true
+	cfg.Loc = time.UTC
+	cfg.Params = map[string]string{"charset": "utf8mb4"}
 
-	// DB 接続プール初期化（既存設定を維持しつつ UTC / ParseTime を有効化）
-	db, err := connectDB()
+	switch {
+	case instanceConnectionName != "":
+		cfg.Net = "unix"
+		cfg.Addr = "/cloudsql/" + instanceConnectionName
+	case strings.HasPrefix(dbHost, "/cloudsql/"):
+		cfg.Net = "unix"
+		cfg.Addr = dbHost
+	case strings.HasPrefix(dbHost, "unix(") && strings.HasSuffix(dbHost, ")"):
+		cfg.Net = "unix"
+		cfg.Addr = strings.TrimSuffix(strings.TrimPrefix(dbHost, "unix("), ")")
+	case strings.HasPrefix(dbHost, "tcp(") && strings.HasSuffix(dbHost, ")"):
+		cfg.Net = "tcp"
+		cfg.Addr = strings.TrimSuffix(strings.TrimPrefix(dbHost, "tcp("), ")")
+	default:
+		if dbHost == "" {
+			dbHost = "127.0.0.1"
+		}
+		cfg.Net = "tcp"
+		if strings.Contains(dbHost, ":") {
+			cfg.Addr = dbHost
+		} else {
+			cfg.Addr = fmt.Sprintf("%s:%s", dbHost, dbPort)
+		}
+	}
+
+	if cfg.Net == "tcp" {
+		if caPath := os.Getenv("DB_SSL_CA"); caPath != "" {
+			if err := registerMySQLTLS(caPath, os.Getenv("DB_SSL_CERT"), os.Getenv("DB_SSL_KEY")); err != nil {
+				return fmt.Errorf("failed to register MySQL TLS config: %w", err)
+			}
+			cfg.TLSConfig = "custom"
+		} else if _, err := os.Stat("certs/server-ca.pem"); err == nil {
+			if err := registerMySQLTLS("certs/server-ca.pem", "certs/client-cert.pem", "certs/client-key.pem"); err != nil {
+				return fmt.Errorf("failed to register local PEM TLS config: %w", err)
+			}
+			cfg.TLSConfig = "custom"
+		}
+	}
+
+	var err error
+	db, err = sql.Open("mysql", cfg.FormatDSN())
 	if err != nil {
-		log.Fatalf("DB Connection Error: %v", err)
+		return fmt.Errorf("sql.Open failed: %w", err)
 	}
-	defer db.Close()
-
 	db.SetMaxOpenConns(25)
 	db.SetMaxIdleConns(10)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
-	pingCtx, cancelPing := context.WithTimeout(ctx, 10*time.Second)
-	defer cancelPing()
-	if err := db.PingContext(pingCtx); err != nil {
-		log.Fatalf("DB Ping Error: %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		return fmt.Errorf("db.Ping failed: %w", err)
+	}
+	return nil
+}
+
+func registerMySQLTLS(caPath, certPath, keyPath string) error {
+	rootCertPool := x509.NewCertPool()
+	pemBytes, err := os.ReadFile(caPath)
+	if err != nil {
+		return err
+	}
+	if ok := rootCertPool.AppendCertsFromPEM(pemBytes); !ok {
+		return fmt.Errorf("failed to append CA PEM")
 	}
 
-	// 認証ミドルウェア初期化
+	tlsCfg := &tls.Config{
+		RootCAs:            rootCertPool,
+		InsecureSkipVerify: true, // Cloud SQL 自己署名サーバー証明書互換（既存動作を維持）
+	}
+
+	if certPath != "" && keyPath != "" {
+		if _, err := os.Stat(certPath); err == nil {
+			clientCert, err := tls.LoadX509KeyPair(certPath, keyPath)
+			if err != nil {
+				return err
+			}
+			tlsCfg.Certificates = []tls.Certificate{clientCert}
+		}
+	}
+
+	return mysql.RegisterTLSConfig("custom", tlsCfg)
+}
+
+func buildImageStorage(ctx context.Context) (repository.ImageStorage, error) {
+	bucketName := strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME"))
+	if bucketName != "" {
+		objectPrefix := strings.TrimSpace(os.Getenv("GCS_OBJECT_PREFIX"))
+		publicBaseURL := strings.TrimSpace(os.Getenv("GCS_PUBLIC_BASE_URL"))
+		return repository.NewGCSImageStorage(ctx, bucketName, objectPrefix, publicBaseURL)
+	}
+	uploadDir := strings.TrimSpace(os.Getenv("LOCAL_UPLOAD_DIR"))
+	if uploadDir == "" {
+		uploadDir = "./uploads"
+	}
+	log.Printf("INFO: GCS_BUCKET_NAME is not set; using local image storage at %s", uploadDir)
+	return repository.NewLocalImageStorage(uploadDir, "/api/v1/uploads/files")
+}
+
+func main() {
+	if err := godotenv.Load(); err != nil {
+		log.Println("No .env file found; using system environment variables")
+	}
+
+	if err := initDB(); err != nil {
+		log.Fatalf("DB Init Error: %v", err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+
+	// 共通ミドルウェア初期化
+	corsMW := middleware.NewCORSFromEnv()
 	authMW, err := middleware.NewAuthMiddlewareFromEnv()
 	if err != nil {
 		log.Fatalf("Auth Middleware Setup Error: %v", err)
 	}
 
-	// 画像ストレージ初期化（GCS_BUCKET_NAME 有無で切替）
-	var (
-		imageStorage repository.ImageStorage
-		localStorage *repository.LocalImageStorage
-		gcsStorage   *repository.GCSImageStorage
-	)
-	if bucket := strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME")); bucket != "" {
-		gcsStorage, err = repository.NewGCSImageStorage(
-			ctx,
-			bucket,
-			os.Getenv("GCS_OBJECT_PREFIX"),
-			os.Getenv("GCS_PUBLIC_BASE_URL"),
-		)
-		if err != nil {
-			log.Fatalf("GCS Storage Setup Error: %v", err)
-		}
-		defer func() {
-			if closeErr := gcsStorage.Close(); closeErr != nil {
-				log.Printf("GCS Client Close Error: %v", closeErr)
-			}
-		}()
-		imageStorage = gcsStorage
-		log.Printf("ImageStorage: GCS (bucket=%s)", bucket)
-	} else {
-		uploadDir := strings.TrimSpace(os.Getenv("LOCAL_UPLOAD_DIR"))
-		if uploadDir == "" {
-			uploadDir = "./uploads"
-		}
-		localStorage, err = repository.NewLocalImageStorage(uploadDir, "/api/v1/uploads/files")
-		if err != nil {
-			log.Fatalf("Local Storage Setup Error: %v", err)
-		}
-		imageStorage = localStorage
-		log.Printf("ImageStorage: Local (%s)", uploadDir)
+	// 画像ストレージ初期化
+	imageStorage, err := buildImageStorage(ctx)
+	if err != nil {
+		log.Fatalf("Image Storage Setup Error: %v", err)
 	}
 
-	// DI: Repository -> Service -> Handler
+	// 依存性注入（Repository -> Service -> Handler）
 	categoryRepo := repository.NewCategoryRepository(db)
 	userRepo := repository.NewUserRepository(db)
+	itemRepo := repository.NewItemRepository(db)
+	orderRepo := repository.NewOrderRepository(db)
+	notificationRepo := repository.NewNotificationRepository(db)
+	engagementRepo := repository.NewEngagementRepository(db)
+	negotiationRepo := repository.NewNegotiationRepository(db)
 
+	notificationService := service.NewNotificationService(notificationRepo)
 	categoryService := service.NewCategoryService(categoryRepo)
 	authService := service.NewAuthService(userRepo)
 	userService := service.NewUserService(userRepo)
 	uploadService := service.NewUploadService(imageStorage)
+	itemService := service.NewItemService(itemRepo, engagementRepo)
+	orderService := service.NewOrderService(orderRepo, notificationService)
+	engagementService := service.NewEngagementService(engagementRepo, notificationService)
+	negotiationService := service.NewNegotiationService(negotiationRepo, notificationService)
 
 	categoryHandler := handler.NewCategoryHandler(categoryService)
 	authHandler := handler.NewAuthHandler(authService, authMW)
 	userHandler := handler.NewUserHandler(userService)
+	localStorage, _ := imageStorage.(*repository.LocalImageStorage)
 	uploadHandler := handler.NewUploadHandler(uploadService, localStorage)
+	itemHandler := handler.NewItemHandler(itemService)
+	orderHandler := handler.NewOrderHandler(orderService)
+	socialHandler := handler.NewSocialHandler(engagementService, notificationService)
+	negotiationHandler := handler.NewNegotiationHandler(negotiationService)
 
-	// ルーター構成
 	r := chi.NewRouter()
-	r.Use(middleware.Recoverer)
-	r.Use(middleware.NewCORSFromEnv())
-	r.NotFound(middleware.NotFoundHandler)
-	r.MethodNotAllowed(middleware.MethodNotAllowedHandler)
+	r.Use(chimiddleware.RequestID)
+	r.Use(chimiddleware.RealIP)
+	r.Use(chimiddleware.Logger)
+	r.Use(chimiddleware.Recoverer)
+	r.Use(corsMW)
 
-	// 既存ヘルスチェック維持
-	r.Get("/", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = w.Write([]byte("Hello from Go Backend!"))
+	// 統一エラー形式での 404 / 405
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		middleware.WriteError(w, http.StatusNotFound, model.ErrCodeNotFound, "指定されたエンドポイントは存在しません。", nil)
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		middleware.WriteError(w, http.StatusMethodNotAllowed, model.ErrCodeMethodNotAllowed, "許可されていないHTTPメソッドです。", nil)
 	})
 
-	// Phase 0〜1 API (/api/v1)
+	// ヘルスチェック
+	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
+		middleware.WriteJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	})
+
+	// /api/v1 ルーティング（Phase 0〜3）
 	r.Route("/api/v1", func(r chi.Router) {
-		// 認証不要エンドポイント
+		// Phase 0〜1: 認証不要
 		r.Get("/categories", categoryHandler.List)
 		r.Post("/auth/signup", authHandler.Signup)
 		r.Post("/auth/login", authHandler.Login)
 		r.Get("/users/{userId}", userHandler.GetPublicUser)
 		r.Get("/uploads/files/{filename}", uploadHandler.ServeLocalFile)
 
-		// 認証必須エンドポイント
+		// Phase 2: 商品閲覧（任意認証: ログイン中なら下書き・原価・いいね・ウィッシュリスト状態補完）
+		r.Group(func(r chi.Router) {
+			r.Use(authMW.OptionalAuth)
+			r.Get("/items", itemHandler.List)
+			r.Get("/items/{itemId}", itemHandler.GetDetail)
+		})
+
+		// Phase 3: 公開コメント一覧（認証不要）
+		r.Get("/items/{itemId}/comments", socialHandler.ListComments)
+
+		// 認証必須ルート
 		r.Group(func(r chi.Router) {
 			r.Use(authMW.RequireAuth)
+
+			// Phase 1
 			r.Post("/auth/logout", authHandler.Logout)
 			r.Get("/me", userHandler.GetMe)
 			r.Patch("/me/profile", userHandler.UpdateMyProfile)
 			r.Post("/uploads/images", uploadHandler.UploadImage)
+
+			// Phase 2: 商品管理
+			r.Post("/items", itemHandler.Create)
+			r.Patch("/items/{itemId}", itemHandler.Update)
+			r.Delete("/items/{itemId}", itemHandler.Delete)
+
+			// Phase 2: 取引・評価
+			r.Post("/orders", orderHandler.Create)
+			r.Get("/orders", orderHandler.List)
+			r.Get("/orders/{orderId}", orderHandler.GetDetail)
+			r.Patch("/orders/{orderId}/status", orderHandler.UpdateStatus)
+			r.Post("/orders/{orderId}/reviews", orderHandler.CreateReview)
+
+			// Phase 3: 公開コメント投稿・いいね
+			r.Post("/items/{itemId}/comments", socialHandler.CreateComment)
+			r.Post("/items/{itemId}/like", socialHandler.LikeItem)
+			r.Delete("/items/{itemId}/like", socialHandler.UnlikeItem)
+
+			// Phase 3: 二者間交渉・価格オファー
+			r.Get("/negotiations", negotiationHandler.ListThreads)
+			r.Post("/items/{itemId}/negotiations", negotiationHandler.StartOrGetThread)
+			r.Get("/negotiations/{threadId}/messages", negotiationHandler.ListMessages)
+			r.Post("/negotiations/{threadId}/messages", negotiationHandler.CreateMessage)
+			r.Post("/negotiations/{threadId}/offers/{messageId}/respond", negotiationHandler.RespondOffer)
+
+			// Phase 3: ウィッシュリスト
+			r.Get("/wishlists", socialHandler.ListWishlists)
+			r.Post("/wishlists", socialHandler.UpsertWishlist)
+			r.Delete("/wishlists/{itemId}", socialHandler.DeleteWishlist)
+
+			// Phase 3: 通知
+			r.Get("/notifications", socialHandler.ListNotifications)
+			r.Patch("/notifications/{notificationId}/read", socialHandler.MarkNotificationRead)
 		})
 	})
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
 
 	srv := &http.Server{
 		Addr:              ":" + port,
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       120 * time.Second,
 	}
 
-	// Graceful Shutdown
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("Server shutdown error: %v", err)
-		}
-	}()
-
-	log.Printf("Server running on port %s...", port)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("Server failed to start: %v", err)
+	log.Printf("Hermes backend server listening on :%s", port)
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatalf("Server stopped: %v", err)
 	}
-}
-
-// DB接続処理（既存 Cloud SQL / ローカル接続設定を維持し、UTC + ParseTime を追加）
-func connectDB() (*sql.DB, error) {
-	user := os.Getenv("MYSQL_USER")
-	pwd := os.Getenv("MYSQL_PWD")
-	host := os.Getenv("MYSQL_HOST")
-	dbname := os.Getenv("MYSQL_DATABASE")
-
-	cfg := mysql.NewConfig()
-	cfg.User = user
-	cfg.Passwd = pwd
-	cfg.DBName = dbname
-	cfg.AllowNativePasswords = true
-	cfg.ParseTime = true
-	cfg.Loc = time.UTC
-	cfg.Params = map[string]string{
-		"time_zone": "'+00:00'",
-		"charset":   "utf8mb4",
-	}
-
-	if strings.HasPrefix(host, "unix(") && strings.HasSuffix(host, ")") {
-		cfg.Net = "unix"
-		cfg.Addr = strings.TrimSuffix(strings.TrimPrefix(host, "unix("), ")")
-	} else {
-		cfg.Net = "tcp"
-		if host != "" && !strings.Contains(host, ":") {
-			host = host + ":3306"
-		}
-		cfg.Addr = host
-
-		// デフォルトは既存通り certs/*.pem を使った Cloud SQL TLS 接続。
-		// ローカル Docker MySQL 等で証明書を使わない場合のみ MYSQL_DISABLE_TLS=true で無効化可能。
-		if !strings.EqualFold(strings.TrimSpace(os.Getenv("MYSQL_DISABLE_TLS")), "true") {
-			if err := registerCloudSQLTLS(); err != nil {
-				return nil, fmt.Errorf("TLS setup failed: %w", err)
-			}
-			cfg.TLSConfig = "custom"
-		}
-	}
-
-	return sql.Open("mysql", cfg.FormatDSN())
-}
-
-// PEM ファイルを読み込んで TLS 設定を登録
-func registerCloudSQLTLS() error {
-	rootCertPool := x509.NewCertPool()
-	pem, err := os.ReadFile("certs/server-ca.pem")
-	if err != nil {
-		return fmt.Errorf("certs/server-ca.pem の読み込み失敗: %w", err)
-	}
-	if ok := rootCertPool.AppendCertsFromPEM(pem); !ok {
-		return fmt.Errorf("certs/server-ca.pem のパース失敗")
-	}
-
-	clientCert := make([]tls.Certificate, 0, 1)
-	certs, err := tls.LoadX509KeyPair("certs/client-cert.pem", "certs/client-key.pem")
-	if err != nil {
-		return fmt.Errorf("クライアント証明書の読み込み失敗: %w", err)
-	}
-	clientCert = append(clientCert, certs)
-
-	return mysql.RegisterTLSConfig("custom", &tls.Config{
-		RootCAs:            rootCertPool,
-		Certificates:       clientCert,
-		InsecureSkipVerify: true,
-	})
 }

@@ -132,6 +132,28 @@ func (m *AuthMiddleware) ClearSessionCookie(w http.ResponseWriter) {
 	})
 }
 
+func (m *AuthMiddleware) parseClaimsFromRequest(r *http.Request) (*SessionClaims, bool) {
+	cookie, err := r.Cookie(SessionCookieName)
+	if err != nil || strings.TrimSpace(cookie.Value) == "" {
+		return nil, false
+	}
+
+	claims := &SessionClaims{}
+	token, err := jwt.ParseWithClaims(
+		cookie.Value,
+		claims,
+		func(t *jwt.Token) (any, error) {
+			return m.jwtSecret, nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(),
+	)
+	if err != nil || !token.Valid || strings.TrimSpace(claims.Subject) == "" {
+		return nil, false
+	}
+	return claims, true
+}
+
 func (m *AuthMiddleware) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cookie, err := r.Cookie(SessionCookieName)
@@ -140,17 +162,8 @@ func (m *AuthMiddleware) RequireAuth(next http.Handler) http.Handler {
 			return
 		}
 
-		claims := &SessionClaims{}
-		token, err := jwt.ParseWithClaims(
-			cookie.Value,
-			claims,
-			func(t *jwt.Token) (any, error) {
-				return m.jwtSecret, nil
-			},
-			jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
-			jwt.WithExpirationRequired(),
-		)
-		if err != nil || !token.Valid || strings.TrimSpace(claims.Subject) == "" {
+		claims, ok := m.parseClaimsFromRequest(r)
+		if !ok {
 			WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "セッションが無効または期限切れです。", nil)
 			return
 		}
@@ -158,6 +171,19 @@ func (m *AuthMiddleware) RequireAuth(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), contextKeyUserID, claims.Subject)
 		ctx = context.WithValue(ctx, contextKeyUserRole, claims.Role)
 		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// OptionalAuth は有効なセッション Cookie がある場合のみ userID を context に格納し、未認証でも通過させる。
+func (m *AuthMiddleware) OptionalAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if claims, ok := m.parseClaimsFromRequest(r); ok {
+			ctx := context.WithValue(r.Context(), contextKeyUserID, claims.Subject)
+			ctx = context.WithValue(ctx, contextKeyUserRole, claims.Role)
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

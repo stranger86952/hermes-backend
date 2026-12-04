@@ -1,0 +1,648 @@
+// File: internal/service/item_service.go
+package service
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"github.com/stranger86952/hermes-backend/internal/model"
+	"github.com/stranger86952/hermes-backend/internal/repository"
+)
+
+const (
+	defaultItemListLimit = 20
+	maxItemListLimit     = 50
+	maxItemImages        = 10
+	maxDimensionMM       = 999999.9
+)
+
+type ListItemsInput struct {
+	Query         string
+	SearchMode    string
+	CategoryID    *uint32
+	MinPrice      *int
+	MaxPrice      *int
+	SaleStatus    string
+	SellerID      string
+	Sort          string
+	Limit         int
+	Cursor        string
+	CurrentUserID string
+}
+
+type ItemService struct {
+	itemRepo       *repository.ItemRepository
+	engagementRepo *repository.EngagementRepository
+}
+
+func NewItemService(itemRepo *repository.ItemRepository, engagementRepo *repository.EngagementRepository) *ItemService {
+	return &ItemService{
+		itemRepo:       itemRepo,
+		engagementRepo: engagementRepo,
+	}
+}
+
+func (s *ItemService) List(ctx context.Context, in ListItemsInput) (*model.ItemListResponse, error) {
+	fieldErrors := map[string]any{}
+
+	searchMode := strings.TrimSpace(in.SearchMode)
+	if searchMode == "" {
+		searchMode = "sql"
+	}
+	if searchMode != "sql" && searchMode != "hybrid" {
+		fieldErrors["searchMode"] = "searchModeは sql または hybrid を指定してください。"
+	}
+
+	saleStatus := strings.TrimSpace(in.SaleStatus)
+	if saleStatus == "" {
+		saleStatus = "on_sale"
+	}
+	switch saleStatus {
+	case "on_sale", "sold", "reserved", "all":
+	default:
+		fieldErrors["saleStatus"] = "saleStatusは on_sale, sold, reserved, all のいずれかを指定してください。"
+	}
+
+	sortBy := strings.TrimSpace(in.Sort)
+	if sortBy == "" {
+		sortBy = "newest"
+	}
+	switch sortBy {
+	case "newest", "price_asc", "price_desc", "popular":
+	default:
+		fieldErrors["sort"] = "sortは newest, price_asc, price_desc, popular のいずれかを指定してください。"
+	}
+
+	limit := in.Limit
+	if limit == 0 {
+		limit = defaultItemListLimit
+	} else if limit < 0 {
+		fieldErrors["limit"] = "limitは1以上の整数を指定してください。"
+	} else if limit > maxItemListLimit {
+		limit = maxItemListLimit
+	}
+
+	if in.MinPrice != nil && *in.MinPrice < 0 {
+		fieldErrors["minPrice"] = "minPriceは0以上の整数を指定してください。"
+	}
+	if in.MaxPrice != nil && *in.MaxPrice < 0 {
+		fieldErrors["maxPrice"] = "maxPriceは0以上の整数を指定してください。"
+	}
+	if in.MinPrice != nil && in.MaxPrice != nil && *in.MinPrice > *in.MaxPrice {
+		fieldErrors["minPrice"] = "minPriceはmaxPrice以下にしてください。"
+	}
+
+	targetSellerID := strings.TrimSpace(in.SellerID)
+	includePrivate := false
+	if targetSellerID == "me" {
+		if in.CurrentUserID == "" {
+			return nil, model.NewAppError(http.StatusUnauthorized, model.ErrCodeUnauthorized, "認証が必要です。", nil)
+		}
+		targetSellerID = in.CurrentUserID
+		includePrivate = true
+	} else if targetSellerID != "" && in.CurrentUserID != "" && targetSellerID == in.CurrentUserID {
+		includePrivate = true
+	}
+
+	var decodedCursor *repository.ItemCursor
+	if strings.TrimSpace(in.Cursor) != "" {
+		c, err := decodeItemCursor(in.Cursor)
+		if err != nil || c.Sort != sortBy || c.ID == "" {
+			fieldErrors["cursor"] = "cursorが不正です。"
+		} else {
+			decodedCursor = c
+		}
+	}
+
+	if len(fieldErrors) > 0 {
+		return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "クエリパラメータを確認してください。", fieldErrors)
+	}
+
+	rows, err := s.itemRepo.List(ctx, repository.ListItemsFilter{
+		Query:          in.Query,
+		SearchMode:     searchMode,
+		CategoryID:     in.CategoryID,
+		MinPrice:       in.MinPrice,
+		MaxPrice:       in.MaxPrice,
+		SaleStatus:     saleStatus,
+		SellerID:       targetSellerID,
+		IncludePrivate: includePrivate,
+		Sort:           sortBy,
+		Limit:          limit,
+		Cursor:         decodedCursor,
+		Now:            time.Now().UTC(),
+	})
+	if err != nil {
+		return nil, model.WrapInternalError(err)
+	}
+
+	var nextCursor *string
+	if len(rows) > limit {
+		rows = rows[:limit]
+		last := rows[limit-1]
+		encoded, err := encodeItemCursor(repository.ItemCursor{
+			Sort:      sortBy,
+			ID:        last.Summary.ID,
+			CreatedAt: last.CreatedAt.UTC().UnixMilli(),
+			Price:     last.Summary.EffectivePrice,
+			LikeCount: last.Summary.LikeCount,
+		})
+		if err != nil {
+			return nil, model.WrapInternalError(err)
+		}
+		nextCursor = &encoded
+	}
+
+	items := make([]model.ItemSummary, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, row.Summary)
+	}
+
+	return &model.ItemListResponse{
+		Items:      items,
+		NextCursor: nextCursor,
+	}, nil
+}
+
+func (s *ItemService) Create(ctx context.Context, sellerID string, req model.CreateItemRequest) (*model.ItemDetailResponse, error) {
+	fieldErrors := map[string]any{}
+
+	title := strings.TrimSpace(req.Title)
+	if n := utf8.RuneCountInString(title); n == 0 || n > 200 {
+		fieldErrors["title"] = "商品名は1文字以上200文字以内で入力してください。"
+	}
+
+	description := strings.TrimSpace(req.Description)
+	if n := utf8.RuneCountInString(description); n == 0 || n > 10000 {
+		fieldErrors["description"] = "商品説明は1文字以上10000文字以内で入力してください。"
+	}
+
+	if req.CategoryID == 0 {
+		fieldErrors["categoryId"] = "categoryIdを指定してください。"
+	}
+
+	condition := strings.TrimSpace(req.ItemCondition)
+	if n := utf8.RuneCountInString(condition); n == 0 || n > 30 {
+		fieldErrors["itemCondition"] = "商品状態は1文字以上30文字以内で入力してください。"
+	}
+
+	if req.BasePrice <= 0 {
+		fieldErrors["basePrice"] = "価格は1円以上の整数で入力してください。"
+	}
+
+	if req.CostPrice != nil && *req.CostPrice < 0 {
+		fieldErrors["costPrice"] = "原価は0円以上の整数で入力してください。"
+	}
+
+	if req.SalePrice != nil {
+		if *req.SalePrice <= 0 || (req.BasePrice > 0 && *req.SalePrice > req.BasePrice) {
+			fieldErrors["salePrice"] = "セール価格は1円以上かつ通常価格以下で入力してください。"
+		}
+	}
+
+	saleStartsAt, err := parseOptionalISO8601Ptr(req.SaleStartsAt)
+	if err != nil {
+		fieldErrors["saleStartsAt"] = "saleStartsAtはISO 8601形式で指定してください。"
+	}
+	saleEndsAt, err := parseOptionalISO8601Ptr(req.SaleEndsAt)
+	if err != nil {
+		fieldErrors["saleEndsAt"] = "saleEndsAtはISO 8601形式で指定してください。"
+	}
+	if saleStartsAt != nil && saleEndsAt != nil && saleStartsAt.After(*saleEndsAt) {
+		fieldErrors["saleStartsAt"] = "セール開始日時は終了日時以前にしてください。"
+	}
+
+	visibility := strings.TrimSpace(req.Visibility)
+	if visibility == "" {
+		visibility = "public"
+	}
+	if !isAllowedItemVisibility(visibility) {
+		fieldErrors["visibility"] = "visibilityは public, draft, private のいずれかを指定してください。"
+	}
+
+	validateDimensions(req.WidthMM, req.DepthMM, req.HeightMM, req.WeightG, fieldErrors)
+
+	var sizeLabel *string
+	if req.SizeLabel != nil {
+		v := strings.TrimSpace(*req.SizeLabel)
+		if utf8.RuneCountInString(v) > 50 {
+			fieldErrors["sizeLabel"] = "sizeLabelは50文字以内で入力してください。"
+		} else if v != "" {
+			sizeLabel = &v
+		}
+	}
+
+	sizeSource := strings.TrimSpace(req.SizeSource)
+	if sizeSource == "" {
+		sizeSource = "user"
+	}
+	if utf8.RuneCountInString(sizeSource) > 20 {
+		fieldErrors["sizeSource"] = "sizeSourceは20文字以内で入力してください。"
+	}
+
+	images := validateImageInputs(req.Images, fieldErrors)
+
+	if len(fieldErrors) > 0 {
+		return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "入力内容を確認してください。", fieldErrors)
+	}
+
+	itemID := uuid.NewString()
+	err = s.itemRepo.Create(ctx, repository.CreateItemParams{
+		ItemID:        itemID,
+		SellerID:      sellerID,
+		CategoryID:    req.CategoryID,
+		Title:         title,
+		Description:   description,
+		ItemCondition: condition,
+		BasePrice:     req.BasePrice,
+		CostPrice:     req.CostPrice,
+		SalePrice:     req.SalePrice,
+		SaleStartsAt:  saleStartsAt,
+		SaleEndsAt:    saleEndsAt,
+		Visibility:    visibility,
+		WidthMM:       req.WidthMM,
+		DepthMM:       req.DepthMM,
+		HeightMM:      req.HeightMM,
+		WeightG:       req.WeightG,
+		SizeLabel:     sizeLabel,
+		SizeSource:    sizeSource,
+		Images:        images,
+	})
+	if err != nil {
+		if errors.Is(err, repository.ErrCategoryNotFound) {
+			return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeCategoryNotFound, "指定されたカテゴリが存在しません。", map[string]any{"categoryId": req.CategoryID})
+		}
+		return nil, model.WrapInternalError(err)
+	}
+
+	return s.GetDetail(ctx, itemID, sellerID)
+}
+
+func (s *ItemService) GetDetail(ctx context.Context, itemID, viewerUserID string) (*model.ItemDetailResponse, error) {
+	if strings.TrimSpace(itemID) == "" {
+		return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+	}
+
+	detail, err := s.itemRepo.FindDetailByID(ctx, itemID, time.Now().UTC())
+	if err != nil {
+		if errors.Is(err, repository.ErrItemNotFound) {
+			return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+		}
+		return nil, model.WrapInternalError(err)
+	}
+
+	if detail.Visibility == "deleted" {
+		return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+	}
+
+	isOwner := viewerUserID != "" && viewerUserID == detail.SellerID
+	if (detail.Visibility == "draft" || detail.Visibility == "private") && !isOwner {
+		return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+	}
+
+	if !isOwner {
+		detail.CostPrice = nil
+	}
+
+	if viewerUserID != "" && s.engagementRepo != nil {
+		isLiked, isWishlisted, flagErr := s.engagementRepo.GetItemFlags(ctx, viewerUserID, itemID)
+		if flagErr != nil {
+			return nil, model.WrapInternalError(flagErr)
+		}
+		detail.IsLiked = isLiked
+		detail.IsWishlisted = isWishlisted
+	}
+
+	return detail, nil
+}
+
+func (s *ItemService) Update(ctx context.Context, itemID, actorUserID string, req model.UpdateItemRequest) (*model.ItemDetailResponse, error) {
+	if strings.TrimSpace(itemID) == "" {
+		return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+	}
+
+	fieldErrors := map[string]any{}
+	params := repository.UpdateItemParams{}
+
+	if req.Title.Set {
+		if req.Title.Null {
+			fieldErrors["title"] = "商品名はnullにできません。"
+		} else {
+			v := strings.TrimSpace(req.Title.Value)
+			if n := utf8.RuneCountInString(v); n == 0 || n > 200 {
+				fieldErrors["title"] = "商品名は1文字以上200文字以内で入力してください。"
+			} else {
+				params.Title = model.Optional[string]{Set: true, Value: v}
+			}
+		}
+	}
+
+	if req.Description.Set {
+		if req.Description.Null {
+			fieldErrors["description"] = "商品説明はnullにできません。"
+		} else {
+			v := strings.TrimSpace(req.Description.Value)
+			if n := utf8.RuneCountInString(v); n == 0 || n > 10000 {
+				fieldErrors["description"] = "商品説明は1文字以上10000文字以内で入力してください。"
+			} else {
+				params.Description = model.Optional[string]{Set: true, Value: v}
+			}
+		}
+	}
+
+	if req.CategoryID.Set {
+		if req.CategoryID.Null || req.CategoryID.Value == 0 {
+			fieldErrors["categoryId"] = "有効なcategoryIdを指定してください。"
+		} else {
+			params.CategoryID = model.Optional[uint32]{Set: true, Value: req.CategoryID.Value}
+		}
+	}
+
+	if req.ItemCondition.Set {
+		if req.ItemCondition.Null {
+			fieldErrors["itemCondition"] = "商品状態はnullにできません。"
+		} else {
+			v := strings.TrimSpace(req.ItemCondition.Value)
+			if n := utf8.RuneCountInString(v); n == 0 || n > 30 {
+				fieldErrors["itemCondition"] = "商品状態は1文字以上30文字以内で入力してください。"
+			} else {
+				params.ItemCondition = model.Optional[string]{Set: true, Value: v}
+			}
+		}
+	}
+
+	if req.BasePrice.Set {
+		if req.BasePrice.Null || req.BasePrice.Value <= 0 {
+			fieldErrors["basePrice"] = "価格は1円以上の整数で入力してください。"
+		} else {
+			params.BasePrice = model.Optional[int]{Set: true, Value: req.BasePrice.Value}
+		}
+	}
+
+	if req.CostPrice.Set {
+		if req.CostPrice.Null {
+			params.CostPrice = model.Optional[int]{Set: true, Null: true}
+		} else if req.CostPrice.Value < 0 {
+			fieldErrors["costPrice"] = "原価は0円以上の整数で入力してください。"
+		} else {
+			params.CostPrice = model.Optional[int]{Set: true, Value: req.CostPrice.Value}
+		}
+	}
+
+	if req.SalePrice.Set {
+		if req.SalePrice.Null {
+			params.SalePrice = model.Optional[int]{Set: true, Null: true}
+		} else if req.SalePrice.Value <= 0 {
+			fieldErrors["salePrice"] = "セール価格は1円以上の整数で入力してください。"
+		} else {
+			params.SalePrice = model.Optional[int]{Set: true, Value: req.SalePrice.Value}
+		}
+	}
+
+	if req.SaleStartsAt.Set {
+		if req.SaleStartsAt.Null || strings.TrimSpace(req.SaleStartsAt.Value) == "" {
+			params.SaleStartsAt = model.Optional[time.Time]{Set: true, Null: true}
+		} else if parsed, err := parseISO8601(req.SaleStartsAt.Value); err != nil {
+			fieldErrors["saleStartsAt"] = "saleStartsAtはISO 8601形式で指定してください。"
+		} else {
+			params.SaleStartsAt = model.Optional[time.Time]{Set: true, Value: parsed}
+		}
+	}
+
+	if req.SaleEndsAt.Set {
+		if req.SaleEndsAt.Null || strings.TrimSpace(req.SaleEndsAt.Value) == "" {
+			params.SaleEndsAt = model.Optional[time.Time]{Set: true, Null: true}
+		} else if parsed, err := parseISO8601(req.SaleEndsAt.Value); err != nil {
+			fieldErrors["saleEndsAt"] = "saleEndsAtはISO 8601形式で指定してください。"
+		} else {
+			params.SaleEndsAt = model.Optional[time.Time]{Set: true, Value: parsed}
+		}
+	}
+
+	if req.Visibility.Set {
+		if req.Visibility.Null {
+			fieldErrors["visibility"] = "visibilityはnullにできません。"
+		} else {
+			v := strings.TrimSpace(req.Visibility.Value)
+			if !isAllowedItemVisibility(v) {
+				fieldErrors["visibility"] = "visibilityは public, draft, private のいずれかを指定してください。"
+			} else {
+				params.Visibility = model.Optional[string]{Set: true, Value: v}
+			}
+		}
+	}
+
+	if req.WidthMM.Set {
+		if req.WidthMM.Null {
+			params.WidthMM = model.Optional[float64]{Set: true, Null: true}
+		} else if req.WidthMM.Value <= 0 || req.WidthMM.Value > maxDimensionMM {
+			fieldErrors["widthMm"] = "widthMmは正の数値で入力してください。"
+		} else {
+			params.WidthMM = model.Optional[float64]{Set: true, Value: req.WidthMM.Value}
+		}
+	}
+	if req.DepthMM.Set {
+		if req.DepthMM.Null {
+			params.DepthMM = model.Optional[float64]{Set: true, Null: true}
+		} else if req.DepthMM.Value <= 0 || req.DepthMM.Value > maxDimensionMM {
+			fieldErrors["depthMm"] = "depthMmは正の数値で入力してください。"
+		} else {
+			params.DepthMM = model.Optional[float64]{Set: true, Value: req.DepthMM.Value}
+		}
+	}
+	if req.HeightMM.Set {
+		if req.HeightMM.Null {
+			params.HeightMM = model.Optional[float64]{Set: true, Null: true}
+		} else if req.HeightMM.Value <= 0 || req.HeightMM.Value > maxDimensionMM {
+			fieldErrors["heightMm"] = "heightMmは正の数値で入力してください。"
+		} else {
+			params.HeightMM = model.Optional[float64]{Set: true, Value: req.HeightMM.Value}
+		}
+	}
+	if req.WeightG.Set {
+		if req.WeightG.Null {
+			params.WeightG = model.Optional[int]{Set: true, Null: true}
+		} else if req.WeightG.Value <= 0 {
+			fieldErrors["weightG"] = "weightGは1以上の整数で入力してください。"
+		} else {
+			params.WeightG = model.Optional[int]{Set: true, Value: req.WeightG.Value}
+		}
+	}
+
+	if req.SizeLabel.Set {
+		if req.SizeLabel.Null || strings.TrimSpace(req.SizeLabel.Value) == "" {
+			params.SizeLabel = model.Optional[string]{Set: true, Null: true}
+		} else {
+			v := strings.TrimSpace(req.SizeLabel.Value)
+			if utf8.RuneCountInString(v) > 50 {
+				fieldErrors["sizeLabel"] = "sizeLabelは50文字以内で入力してください。"
+			} else {
+				params.SizeLabel = model.Optional[string]{Set: true, Value: v}
+			}
+		}
+	}
+
+	if req.SizeSource.Set {
+		if req.SizeSource.Null {
+			fieldErrors["sizeSource"] = "sizeSourceはnullにできません。"
+		} else {
+			v := strings.TrimSpace(req.SizeSource.Value)
+			if n := utf8.RuneCountInString(v); n == 0 || n > 20 {
+				fieldErrors["sizeSource"] = "sizeSourceは1文字以上20文字以内で入力してください。"
+			} else {
+				params.SizeSource = model.Optional[string]{Set: true, Value: v}
+			}
+		}
+	}
+
+	if req.Images.Set {
+		if req.Images.Null {
+			params.Images = model.Optional[[]model.ItemImageInput]{Set: true, Null: true}
+		} else {
+			validated := validateImageInputs(req.Images.Value, fieldErrors)
+			params.Images = model.Optional[[]model.ItemImageInput]{Set: true, Value: validated}
+		}
+	}
+
+	if len(fieldErrors) > 0 {
+		return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "入力内容を確認してください。", fieldErrors)
+	}
+
+	if err := s.itemRepo.Update(ctx, itemID, actorUserID, params); err != nil {
+		var appErr *model.AppError
+		if errors.As(err, &appErr) {
+			return nil, appErr
+		}
+		if errors.Is(err, repository.ErrItemNotFound) {
+			return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+		}
+		if errors.Is(err, repository.ErrItemForbidden) {
+			return nil, model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "この商品を編集する権限がありません。", nil)
+		}
+		if errors.Is(err, repository.ErrCategoryNotFound) {
+			return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeCategoryNotFound, "指定されたカテゴリが存在しません。", nil)
+		}
+		return nil, model.WrapInternalError(err)
+	}
+
+	return s.GetDetail(ctx, itemID, actorUserID)
+}
+
+func (s *ItemService) Delete(ctx context.Context, itemID, actorUserID string) error {
+	if strings.TrimSpace(itemID) == "" {
+		return model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+	}
+	if err := s.itemRepo.SoftDelete(ctx, itemID, actorUserID); err != nil {
+		if errors.Is(err, repository.ErrItemNotFound) {
+			return model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+		}
+		if errors.Is(err, repository.ErrItemForbidden) {
+			return model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "この商品を削除する権限がありません。", nil)
+		}
+		if errors.Is(err, repository.ErrItemAlreadySold) {
+			return model.NewAppError(http.StatusConflict, model.ErrCodeItemAlreadySold, "売却済みの商品は削除できません。", nil)
+		}
+		return model.WrapInternalError(err)
+	}
+	return nil
+}
+
+func isAllowedItemVisibility(v string) bool {
+	return v == "public" || v == "draft" || v == "private"
+}
+
+func validateDimensions(w, d, h *float64, weightG *int, fieldErrors map[string]any) {
+	if w != nil && (*w <= 0 || *w > maxDimensionMM) {
+		fieldErrors["widthMm"] = "widthMmは正の数値で入力してください。"
+	}
+	if d != nil && (*d <= 0 || *d > maxDimensionMM) {
+		fieldErrors["depthMm"] = "depthMmは正の数値で入力してください。"
+	}
+	if h != nil && (*h <= 0 || *h > maxDimensionMM) {
+		fieldErrors["heightMm"] = "heightMmは正の数値で入力してください。"
+	}
+	if weightG != nil && *weightG <= 0 {
+		fieldErrors["weightG"] = "weightGは1以上の整数で入力してください。"
+	}
+}
+
+func validateImageInputs(inputs []model.ItemImageInput, fieldErrors map[string]any) []model.ItemImageInput {
+	if len(inputs) > maxItemImages {
+		fieldErrors["images"] = "画像は最大10枚まで登録できます。"
+		return nil
+	}
+	cleaned := make([]model.ItemImageInput, 0, len(inputs))
+	for _, img := range inputs {
+		u := strings.TrimSpace(img.ImageURL)
+		if u == "" || len(u) > 2048 || !isSafeImageURL(u) {
+			fieldErrors["images"] = "imageUrlは http://, https://, または / で始まる有効なURLを指定してください。"
+			return nil
+		}
+		if img.WidthPX != nil && *img.WidthPX <= 0 {
+			fieldErrors["images"] = "widthPxは正の整数で指定してください。"
+			return nil
+		}
+		if img.HeightPX != nil && *img.HeightPX <= 0 {
+			fieldErrors["images"] = "heightPxは正の整数で指定してください。"
+			return nil
+		}
+		cleaned = append(cleaned, model.ItemImageInput{
+			ImageURL:     u,
+			DisplayOrder: img.DisplayOrder,
+			WidthPX:      img.WidthPX,
+			HeightPX:     img.HeightPX,
+		})
+	}
+	return cleaned
+}
+
+func parseISO8601(s string) (time.Time, error) {
+	trimmed := strings.TrimSpace(s)
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return t.UTC(), nil
+	}
+	t, err := time.Parse(time.RFC3339, trimmed)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t.UTC(), nil
+}
+
+func parseOptionalISO8601Ptr(s *string) (*time.Time, error) {
+	if s == nil || strings.TrimSpace(*s) == "" {
+		return nil, nil
+	}
+	t, err := parseISO8601(*s)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func encodeItemCursor(c repository.ItemCursor) (string, error) {
+	b, err := json.Marshal(c)
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func decodeItemCursor(raw string) (*repository.ItemCursor, error) {
+	b, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, err
+	}
+	var c repository.ItemCursor
+	if err := json.Unmarshal(b, &c); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
