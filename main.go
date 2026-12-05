@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -121,7 +122,7 @@ func main() {
 	r.Use(chimw.RequestID)
 	r.Use(chimw.RealIP)
 	r.Use(chimw.Logger)
-	r.Use(chimw.Recoverer)
+	r.Use(middleware.Recoverer)
 	r.Use(corsMW)
 
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
@@ -278,9 +279,13 @@ func initDB() (*sql.DB, error) {
 		} else if ok {
 			tlsParam = "&tls=custom"
 		}
+		addr := dbHost
+		if _, _, splitErr := net.SplitHostPort(dbHost); splitErr != nil {
+			addr = net.JoinHostPort(dbHost, dbPort)
+		}
 		dsn = fmt.Sprintf(
-			"%s:%s@tcp(%s:%s)/%s?parseTime=true&loc=UTC&charset=utf8mb4&collation=utf8mb4_0900_ai_ci%s",
-			dbUser, dbPwd, dbHost, dbPort, dbName, tlsParam,
+			"%s:%s@tcp(%s)/%s?parseTime=true&loc=UTC&charset=utf8mb4&collation=utf8mb4_0900_ai_ci%s",
+			dbUser, dbPwd, addr, dbName, tlsParam,
 		)
 	}
 
