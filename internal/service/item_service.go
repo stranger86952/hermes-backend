@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -13,40 +14,53 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/stranger86952/hermes-backend/internal/ai"
 	"github.com/stranger86952/hermes-backend/internal/model"
 	"github.com/stranger86952/hermes-backend/internal/repository"
+	"github.com/stranger86952/hermes-backend/internal/search"
 )
 
 const (
-	defaultItemListLimit = 20
-	maxItemListLimit     = 50
-	maxItemImages        = 10
-	maxDimensionMM       = 999999.9
+	defaultItemListLimit   = 20
+	maxItemListLimit       = 50
+	maxItemImages          = 10
+	maxDimensionMM         = 999999.9
+	maxHybridSQLCandidates = 1000
 )
 
 type ListItemsInput struct {
-	Query         string
-	SearchMode    string
-	CategoryID    *uint32
-	MinPrice      *int
-	MaxPrice      *int
-	SaleStatus    string
-	SellerID      string
-	Sort          string
-	Limit         int
-	Cursor        string
-	CurrentUserID string
+	Query           string
+	SearchMode      string
+	CategoryID      *uint32
+	MinPrice        *int
+	MaxPrice        *int
+	MaxWidthMM      *float64
+	MaxDepthMM      *float64
+	MaxHeightMM     *float64
+	SaleStatus      string
+	SellerID        string
+	ExcludeSellerID string
+	Sort            string
+	Limit           int
+	Cursor          string
+	CurrentUserID   string
 }
 
 type ItemService struct {
 	itemRepo       *repository.ItemRepository
 	engagementRepo *repository.EngagementRepository
+	embedder       ai.Embedder
 }
 
-func NewItemService(itemRepo *repository.ItemRepository, engagementRepo *repository.EngagementRepository) *ItemService {
+func NewItemService(
+	itemRepo *repository.ItemRepository,
+	engagementRepo *repository.EngagementRepository,
+	embedder ai.Embedder,
+) *ItemService {
 	return &ItemService{
 		itemRepo:       itemRepo,
 		engagementRepo: engagementRepo,
+		embedder:       embedder,
 	}
 }
 
@@ -99,6 +113,15 @@ func (s *ItemService) List(ctx context.Context, in ListItemsInput) (*model.ItemL
 	if in.MinPrice != nil && in.MaxPrice != nil && *in.MinPrice > *in.MaxPrice {
 		fieldErrors["minPrice"] = "minPriceはmaxPrice以下にしてください。"
 	}
+	if in.MaxWidthMM != nil && (*in.MaxWidthMM <= 0 || *in.MaxWidthMM > maxDimensionMM) {
+		fieldErrors["maxWidthMm"] = "maxWidthMmは正の数値で指定してください。"
+	}
+	if in.MaxDepthMM != nil && (*in.MaxDepthMM <= 0 || *in.MaxDepthMM > maxDimensionMM) {
+		fieldErrors["maxDepthMm"] = "maxDepthMmは正の数値で指定してください。"
+	}
+	if in.MaxHeightMM != nil && (*in.MaxHeightMM <= 0 || *in.MaxHeightMM > maxDimensionMM) {
+		fieldErrors["maxHeightMm"] = "maxHeightMmは正の数値で指定してください。"
+	}
 
 	targetSellerID := strings.TrimSpace(in.SellerID)
 	includePrivate := false
@@ -112,13 +135,24 @@ func (s *ItemService) List(ctx context.Context, in ListItemsInput) (*model.ItemL
 		includePrivate = true
 	}
 
+	trimmedQuery := strings.TrimSpace(in.Query)
+	useHybrid := searchMode == "hybrid" && trimmedQuery != ""
+
 	var decodedCursor *repository.ItemCursor
 	if strings.TrimSpace(in.Cursor) != "" {
 		c, err := decodeItemCursor(in.Cursor)
-		if err != nil || c.Sort != sortBy || c.ID == "" {
-			fieldErrors["cursor"] = "cursorが不正です。"
+		if useHybrid {
+			if err != nil || c.Sort != "hybrid" || c.Offset < 0 {
+				fieldErrors["cursor"] = "cursorが不正です。"
+			} else {
+				decodedCursor = c
+			}
 		} else {
-			decodedCursor = c
+			if err != nil || c.Sort != sortBy || c.ID == "" {
+				fieldErrors["cursor"] = "cursorが不正です。"
+			} else {
+				decodedCursor = c
+			}
 		}
 	}
 
@@ -126,20 +160,30 @@ func (s *ItemService) List(ctx context.Context, in ListItemsInput) (*model.ItemL
 		return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "クエリパラメータを確認してください。", fieldErrors)
 	}
 
-	rows, err := s.itemRepo.List(ctx, repository.ListItemsFilter{
-		Query:          in.Query,
-		SearchMode:     searchMode,
-		CategoryID:     in.CategoryID,
-		MinPrice:       in.MinPrice,
-		MaxPrice:       in.MaxPrice,
-		SaleStatus:     saleStatus,
-		SellerID:       targetSellerID,
-		IncludePrivate: includePrivate,
-		Sort:           sortBy,
-		Limit:          limit,
-		Cursor:         decodedCursor,
-		Now:            time.Now().UTC(),
-	})
+	filter := repository.ListItemsFilter{
+		Query:           trimmedQuery,
+		SearchMode:      searchMode,
+		CategoryID:      in.CategoryID,
+		MinPrice:        in.MinPrice,
+		MaxPrice:        in.MaxPrice,
+		MaxWidthMM:      in.MaxWidthMM,
+		MaxDepthMM:      in.MaxDepthMM,
+		MaxHeightMM:     in.MaxHeightMM,
+		SaleStatus:      saleStatus,
+		SellerID:        targetSellerID,
+		ExcludeSellerID: strings.TrimSpace(in.ExcludeSellerID),
+		IncludePrivate:  includePrivate,
+		Sort:            sortBy,
+		Limit:           limit,
+		Cursor:          decodedCursor,
+		Now:             time.Now().UTC(),
+	}
+
+	if useHybrid {
+		return s.listHybrid(ctx, filter)
+	}
+
+	rows, err := s.itemRepo.List(ctx, filter)
 	if err != nil {
 		return nil, model.WrapInternalError(err)
 	}
@@ -164,6 +208,77 @@ func (s *ItemService) List(ctx context.Context, in ListItemsInput) (*model.ItemL
 	items := make([]model.ItemSummary, 0, len(rows))
 	for _, row := range rows {
 		items = append(items, row.Summary)
+	}
+
+	return &model.ItemListResponse{
+		Items:      items,
+		NextCursor: nextCursor,
+	}, nil
+}
+
+func (s *ItemService) listHybrid(ctx context.Context, filter repository.ListItemsFilter) (*model.ItemListResponse, error) {
+	candidateRows, err := s.itemRepo.ListHybridCandidates(ctx, filter, maxHybridSQLCandidates)
+	if err != nil {
+		return nil, model.WrapInternalError(err)
+	}
+	if len(candidateRows) == 0 {
+		return &model.ItemListResponse{
+			Items:      []model.ItemSummary{},
+			NextCursor: nil,
+		}, nil
+	}
+
+	var queryVec []float32
+	if s.embedder != nil && s.embedder.Enabled() {
+		vec, _, embErr := s.embedder.Embed(ctx, filter.Query)
+		if embErr != nil {
+			log.Printf("hybrid search query embedding failed (falling back to BM25 only): %v", embErr)
+		} else {
+			queryVec = vec
+		}
+	}
+
+	candidates := make([]search.HybridCandidate, len(candidateRows))
+	for i, row := range candidateRows {
+		candidates[i] = search.HybridCandidate{
+			ID:         row.Summary.ID,
+			SearchText: row.SearchText,
+			Embedding:  row.Embedding,
+			CreatedAt:  row.CreatedAt,
+		}
+	}
+
+	ranked := search.RankHybrid(filter.Query, queryVec, candidates)
+
+	offset := 0
+	if filter.Cursor != nil && filter.Cursor.Offset > 0 {
+		offset = filter.Cursor.Offset
+	}
+	if offset >= len(ranked) {
+		return &model.ItemListResponse{
+			Items:      []model.ItemSummary{},
+			NextCursor: nil,
+		}, nil
+	}
+
+	end := offset + filter.Limit
+	var nextCursor *string
+	if end < len(ranked) {
+		encoded, encErr := encodeItemCursor(repository.ItemCursor{
+			Sort:   "hybrid",
+			Offset: end,
+		})
+		if encErr != nil {
+			return nil, model.WrapInternalError(encErr)
+		}
+		nextCursor = &encoded
+	} else {
+		end = len(ranked)
+	}
+
+	items := make([]model.ItemSummary, 0, end-offset)
+	for _, r := range ranked[offset:end] {
+		items = append(items, candidateRows[r.Index].Summary)
 	}
 
 	return &model.ItemListResponse{
@@ -282,6 +397,9 @@ func (s *ItemService) Create(ctx context.Context, sellerID string, req model.Cre
 		}
 		return nil, model.WrapInternalError(err)
 	}
+
+	// 出品時の自動ベクトル化（失敗しても出品自体は成功させる）
+	s.refreshItemEmbeddingBestEffort(ctx, itemID)
 
 	return s.GetDetail(ctx, itemID, sellerID)
 }
@@ -533,6 +651,9 @@ func (s *ItemService) Update(ctx context.Context, itemID, actorUserID string, re
 		return nil, model.WrapInternalError(err)
 	}
 
+	// 更新時の再ベクトル化（失敗しても更新自体は成功させる）
+	s.refreshItemEmbeddingBestEffort(ctx, itemID)
+
 	return s.GetDetail(ctx, itemID, actorUserID)
 }
 
@@ -553,6 +674,59 @@ func (s *ItemService) Delete(ctx context.Context, itemID, actorUserID string) er
 		return model.WrapInternalError(err)
 	}
 	return nil
+}
+
+// ReindexSearchDocuments は embedding IS NULL（force=true 時は全件）の商品を一括ベクトル化する。
+func (s *ItemService) ReindexSearchDocuments(ctx context.Context, force bool) (*model.ReindexResponse, error) {
+	if s.embedder == nil || !s.embedder.Enabled() {
+		return nil, model.NewAppError(http.StatusServiceUnavailable, model.ErrCodeAIUnavailable, "Embedding プロバイダが設定されていません（CUSTOM_EMBEDDING_URL または GEMINI_API_KEY を設定してください）。", nil)
+	}
+
+	docs, err := s.itemRepo.ListSearchDocumentsForReindex(ctx, force)
+	if err != nil {
+		return nil, model.WrapInternalError(err)
+	}
+
+	resp := &model.ReindexResponse{
+		Processed: len(docs),
+	}
+	for _, doc := range docs {
+		vec, modelName, embErr := s.embedder.Embed(ctx, doc.SearchText)
+		if embErr != nil {
+			log.Printf("reindex embedding failed (item=%s): %v", doc.ItemID, embErr)
+			resp.Failed++
+			continue
+		}
+		if err := s.itemRepo.UpsertItemEmbedding(ctx, doc.ItemID, doc.SearchText, vec, modelName); err != nil {
+			log.Printf("reindex save embedding failed (item=%s): %v", doc.ItemID, err)
+			resp.Failed++
+			continue
+		}
+		resp.Succeeded++
+		if resp.EmbeddingModel == "" {
+			resp.EmbeddingModel = modelName
+		}
+	}
+	return resp, nil
+}
+
+func (s *ItemService) refreshItemEmbeddingBestEffort(ctx context.Context, itemID string) {
+	if s.embedder == nil || !s.embedder.Enabled() {
+		return
+	}
+	searchText, err := s.itemRepo.GetSearchTextByItemID(ctx, itemID)
+	if err != nil {
+		log.Printf("refresh embedding fetch search_text failed (item=%s): %v", itemID, err)
+		return
+	}
+	vec, modelName, err := s.embedder.Embed(ctx, searchText)
+	if err != nil {
+		log.Printf("refresh embedding failed (item=%s): %v", itemID, err)
+		return
+	}
+	if err := s.itemRepo.UpsertItemEmbedding(ctx, itemID, searchText, vec, modelName); err != nil {
+		log.Printf("refresh embedding save failed (item=%s): %v", itemID, err)
+	}
 }
 
 func isAllowedItemVisibility(v string) bool {

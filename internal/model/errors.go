@@ -42,6 +42,7 @@ const (
 	ErrCodeAISessionNotFound         = "AI_SESSION_NOT_FOUND"
 	ErrCodeAIUnavailable             = "AI_UNAVAILABLE"
 	ErrCodeAIUpstreamError           = "AI_UPSTREAM_ERROR"
+	ErrCodeAgentTaskNotFound         = "AGENT_TASK_NOT_FOUND"
 )
 
 // ErrorResponse は AGENTS.md 準拠の統一エラーレスポンス形式。

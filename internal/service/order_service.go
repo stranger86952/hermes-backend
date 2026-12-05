@@ -43,6 +43,11 @@ func NewOrderService(orderRepo *repository.OrderRepository, notifySvc *Notificat
 }
 
 func (s *OrderService) Create(ctx context.Context, buyerID string, req model.CreateOrderRequest) (*model.OrderDetailResponse, error) {
+	return s.CreateWithPurchasedBy(ctx, buyerID, "user", req)
+}
+
+// CreateWithPurchasedBy は purchasedBy（"user" または "agent"）を指定して注文を作成する。
+func (s *OrderService) CreateWithPurchasedBy(ctx context.Context, buyerID, purchasedBy string, req model.CreateOrderRequest) (*model.OrderDetailResponse, error) {
 	fieldErrors := map[string]any{}
 
 	itemID := strings.TrimSpace(req.ItemID)
@@ -74,6 +79,10 @@ func (s *OrderService) Create(ctx context.Context, buyerID string, req model.Cre
 		return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "入力内容を確認してください。", fieldErrors)
 	}
 
+	if strings.TrimSpace(purchasedBy) != "agent" {
+		purchasedBy = "user"
+	}
+
 	orderID := uuid.NewString()
 	err := s.orderRepo.CreateOrder(ctx, repository.CreateOrderParams{
 		OrderID:             orderID,
@@ -83,6 +92,7 @@ func (s *OrderService) Create(ctx context.Context, buyerID string, req model.Cre
 		PointsToUse:         req.PointsToUse,
 		NegotiationThreadID: req.NegotiationThreadID,
 		ShippingAddress:     req.ShippingAddress,
+		PurchasedBy:         purchasedBy,
 		Now:                 time.Now().UTC(),
 	})
 	if err != nil {

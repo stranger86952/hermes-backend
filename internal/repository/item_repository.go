@@ -4,6 +4,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -25,30 +26,47 @@ var (
 
 type ItemCursor struct {
 	Sort      string `json:"s"`
-	ID        string `json:"id"`
+	ID        string `json:"id,omitempty"`
 	CreatedAt int64  `json:"t,omitempty"` // UnixMilli（DATETIME(3) の精度を保持）
 	Price     int    `json:"p,omitempty"`
 	LikeCount uint32 `json:"l,omitempty"`
+	Offset    int    `json:"o,omitempty"` // hybrid 検索用オフセット
 }
 
 type ListItemsFilter struct {
-	Query          string
-	SearchMode     string
-	CategoryID     *uint32
-	MinPrice       *int
-	MaxPrice       *int
-	SaleStatus     string
-	SellerID       string
-	IncludePrivate bool
-	Sort           string
-	Limit          int
-	Cursor         *ItemCursor
-	Now            time.Time
+	Query           string
+	SearchMode      string
+	CategoryID      *uint32
+	MinPrice        *int
+	MaxPrice        *int
+	MaxWidthMM      *float64
+	MaxDepthMM      *float64
+	MaxHeightMM     *float64
+	SaleStatus      string
+	SellerID        string
+	ExcludeSellerID string
+	IncludePrivate  bool
+	Sort            string
+	Limit           int
+	Cursor          *ItemCursor
+	Now             time.Time
 }
 
 type ListItemsRow struct {
 	Summary   model.ItemSummary
 	CreatedAt time.Time
+}
+
+type HybridItemCandidateRow struct {
+	Summary    model.ItemSummary
+	CreatedAt  time.Time
+	SearchText string
+	Embedding  []float32
+}
+
+type ReindexDocumentRow struct {
+	ItemID     string
+	SearchText string
 }
 
 type CreateItemParams struct {
@@ -122,34 +140,7 @@ func (r *ItemRepository) List(ctx context.Context, f ListItemsFilter) ([]ListIte
 	// effective_price 算出用パラメータ
 	args = append(args, now, now)
 
-	innerWhere := make([]string, 0, 8)
-	if f.IncludePrivate {
-		innerWhere = append(innerWhere, "i.visibility IN ('public', 'draft', 'private')")
-	} else {
-		innerWhere = append(innerWhere, "i.visibility = 'public'")
-	}
-
-	if f.SellerID != "" {
-		innerWhere = append(innerWhere, "i.seller_id = ?")
-		args = append(args, f.SellerID)
-	}
-
-	if f.SaleStatus != "" && f.SaleStatus != "all" {
-		innerWhere = append(innerWhere, "i.sale_status = ?")
-		args = append(args, f.SaleStatus)
-	}
-
-	if f.CategoryID != nil {
-		innerWhere = append(innerWhere, "i.category_id IN (SELECT id FROM cat_tree)")
-	}
-
-	if q := strings.TrimSpace(f.Query); q != "" {
-		for _, token := range strings.Fields(q) {
-			pattern := "%" + escapeLike(token) + "%"
-			innerWhere = append(innerWhere, "(i.title LIKE ? ESCAPE '!' OR i.description LIKE ? ESCAPE '!')")
-			args = append(args, pattern, pattern)
-		}
-	}
+	innerWhere := buildItemInnerWhere(f, &args, true)
 
 	outerWhere := make([]string, 0, 4)
 	if f.MinPrice != nil {
@@ -285,8 +276,155 @@ func (r *ItemRepository) List(ctx context.Context, f ListItemsFilter) ([]ListIte
 
 	result := make([]ListItemsRow, 0, f.Limit+1)
 	for rows.Next() {
+		row, err := scanListItemSummary(rows, now)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate items: %w", err)
+	}
+
+	return result, nil
+}
+
+// ListHybridCandidates は構造化フィルタのみ SQL で適用し、item_search_documents を結合した候補群（上限 maxCandidates）を取得する。
+func (r *ItemRepository) ListHybridCandidates(ctx context.Context, f ListItemsFilter, maxCandidates int) ([]HybridItemCandidateRow, error) {
+	if maxCandidates <= 0 {
+		maxCandidates = 1000
+	}
+	now := f.Now.UTC()
+	var (
+		cteSQL string
+		args   []any
+	)
+
+	if f.CategoryID != nil {
+		cteSQL = `
+			WITH RECURSIVE cat_tree AS (
+				SELECT id FROM categories WHERE id = ?
+				UNION ALL
+				SELECT c2.id FROM categories c2 INNER JOIN cat_tree ct ON c2.parent_id = ct.id
+			)
+		`
+		args = append(args, *f.CategoryID)
+	}
+
+	args = append(args, now, now)
+	innerWhere := buildItemInnerWhere(f, &args, false)
+
+	outerWhere := make([]string, 0, 2)
+	if f.MinPrice != nil {
+		outerWhere = append(outerWhere, "t.effective_price >= ?")
+		args = append(args, *f.MinPrice)
+	}
+	if f.MaxPrice != nil {
+		outerWhere = append(outerWhere, "t.effective_price <= ?")
+		args = append(args, *f.MaxPrice)
+	}
+	outerWhereSQL := ""
+	if len(outerWhere) > 0 {
+		outerWhereSQL = "WHERE " + strings.Join(outerWhere, " AND ")
+	}
+
+	query := cteSQL + `
+		SELECT
+			t.id,
+			t.seller_id,
+			t.category_id,
+			t.category_name,
+			t.title,
+			t.description,
+			t.item_condition,
+			t.thumbnail_url,
+			t.base_price,
+			t.sale_price,
+			t.sale_starts_at,
+			t.sale_ends_at,
+			t.effective_price,
+			t.visibility,
+			t.sale_status,
+			t.width_mm,
+			t.depth_mm,
+			t.height_mm,
+			t.weight_g,
+			t.size_label,
+			t.size_source,
+			t.like_count,
+			t.seller_display_name,
+			t.seller_avatar_url,
+			t.seller_rating_avg,
+			t.created_at,
+			t.updated_at,
+			t.search_text,
+			t.embedding
+		FROM (
+			SELECT
+				i.id,
+				i.seller_id,
+				i.category_id,
+				c.name AS category_name,
+				i.title,
+				i.description,
+				i.item_condition,
+				(
+					SELECT ii.image_url
+					FROM item_images ii
+					WHERE ii.item_id = i.id
+					ORDER BY ii.display_order ASC, ii.id ASC
+					LIMIT 1
+				) AS thumbnail_url,
+				i.base_price,
+				i.sale_price,
+				i.sale_starts_at,
+				i.sale_ends_at,
+				CASE
+					WHEN i.sale_price IS NOT NULL
+					 AND (i.sale_starts_at IS NULL OR i.sale_starts_at <= ?)
+					 AND (i.sale_ends_at IS NULL OR i.sale_ends_at >= ?)
+					THEN i.sale_price
+					ELSE i.base_price
+				END AS effective_price,
+				i.visibility,
+				i.sale_status,
+				i.width_mm,
+				i.depth_mm,
+				i.height_mm,
+				i.weight_g,
+				i.size_label,
+				i.size_source,
+				i.like_count,
+				u.display_name AS seller_display_name,
+				u.avatar_url AS seller_avatar_url,
+				u.rating_avg AS seller_rating_avg,
+				i.created_at,
+				i.updated_at,
+				sd.search_text,
+				sd.embedding
+			FROM items i
+			INNER JOIN categories c ON c.id = i.category_id
+			INNER JOIN users u ON u.id = i.seller_id
+			LEFT JOIN item_search_documents sd ON sd.item_id = i.id
+			WHERE ` + strings.Join(innerWhere, " AND ") + `
+		) AS t
+		` + outerWhereSQL + `
+		ORDER BY t.created_at DESC, t.id DESC
+		LIMIT ?
+	`
+	args = append(args, maxCandidates)
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query hybrid item candidates: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]HybridItemCandidateRow, 0, 64)
+	for rows.Next() {
 		var (
 			item            model.ItemSummary
+			description     string
 			thumbnailURL    sql.NullString
 			salePrice       sql.NullInt64
 			saleStartsAt    sql.NullTime
@@ -300,6 +438,8 @@ func (r *ItemRepository) List(ctx context.Context, f ListItemsFilter) ([]ListIte
 			sellerRatingRaw []byte
 			createdAt       time.Time
 			updatedAt       time.Time
+			searchText      sql.NullString
+			embeddingRaw    sql.NullString
 		)
 
 		if err := rows.Scan(
@@ -308,6 +448,7 @@ func (r *ItemRepository) List(ctx context.Context, f ListItemsFilter) ([]ListIte
 			&item.CategoryID,
 			&item.CategoryName,
 			&item.Title,
+			&description,
 			&item.ItemCondition,
 			&thumbnailURL,
 			&item.BasePrice,
@@ -329,8 +470,10 @@ func (r *ItemRepository) List(ctx context.Context, f ListItemsFilter) ([]ListIte
 			&sellerRatingRaw,
 			&createdAt,
 			&updatedAt,
+			&searchText,
+			&embeddingRaw,
 		); err != nil {
-			return nil, fmt.Errorf("scan item summary: %w", err)
+			return nil, fmt.Errorf("scan hybrid item candidate: %w", err)
 		}
 
 		sellerRating, err := parseDecimalBytes(sellerRatingRaw)
@@ -379,16 +522,180 @@ func (r *ItemRepository) List(ctx context.Context, f ListItemsFilter) ([]ListIte
 		item.CreatedAt = createdAt.UTC().Format(time.RFC3339)
 		item.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
 
-		result = append(result, ListItemsRow{
-			Summary:   item,
-			CreatedAt: createdAt.UTC(),
+		st := strings.TrimSpace(searchText.String)
+		if !searchText.Valid || st == "" {
+			st = buildItemSearchText(item.Title, description, item.CategoryName, item.SizeLabel)
+		}
+
+		var vec []float32
+		if embeddingRaw.Valid && strings.TrimSpace(embeddingRaw.String) != "" {
+			_ = json.Unmarshal([]byte(embeddingRaw.String), &vec)
+		}
+
+		result = append(result, HybridItemCandidateRow{
+			Summary:    item,
+			CreatedAt:  createdAt.UTC(),
+			SearchText: st,
+			Embedding:  vec,
 		})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate items: %w", err)
+		return nil, fmt.Errorf("iterate hybrid candidates: %w", err)
+	}
+	return result, nil
+}
+
+func buildItemInnerWhere(f ListItemsFilter, args *[]any, applyLikeQuery bool) []string {
+	innerWhere := make([]string, 0, 12)
+	if f.IncludePrivate {
+		innerWhere = append(innerWhere, "i.visibility IN ('public', 'draft', 'private')")
+	} else {
+		innerWhere = append(innerWhere, "i.visibility = 'public'")
 	}
 
-	return result, nil
+	if f.SellerID != "" {
+		innerWhere = append(innerWhere, "i.seller_id = ?")
+		*args = append(*args, f.SellerID)
+	}
+	if f.ExcludeSellerID != "" {
+		innerWhere = append(innerWhere, "i.seller_id != ?")
+		*args = append(*args, f.ExcludeSellerID)
+	}
+
+	if f.SaleStatus != "" && f.SaleStatus != "all" {
+		innerWhere = append(innerWhere, "i.sale_status = ?")
+		*args = append(*args, f.SaleStatus)
+	}
+
+	if f.CategoryID != nil {
+		innerWhere = append(innerWhere, "i.category_id IN (SELECT id FROM cat_tree)")
+	}
+
+	if f.MaxWidthMM != nil {
+		innerWhere = append(innerWhere, "i.width_mm IS NOT NULL AND i.width_mm <= ?")
+		*args = append(*args, *f.MaxWidthMM)
+	}
+	if f.MaxDepthMM != nil {
+		innerWhere = append(innerWhere, "i.depth_mm IS NOT NULL AND i.depth_mm <= ?")
+		*args = append(*args, *f.MaxDepthMM)
+	}
+	if f.MaxHeightMM != nil {
+		innerWhere = append(innerWhere, "i.height_mm IS NOT NULL AND i.height_mm <= ?")
+		*args = append(*args, *f.MaxHeightMM)
+	}
+
+	if applyLikeQuery {
+		if q := strings.TrimSpace(f.Query); q != "" {
+			for _, token := range strings.Fields(q) {
+				pattern := "%" + escapeLike(token) + "%"
+				innerWhere = append(innerWhere, "(i.title LIKE ? ESCAPE '!' OR i.description LIKE ? ESCAPE '!')")
+				*args = append(*args, pattern, pattern)
+			}
+		}
+	}
+
+	return innerWhere
+}
+
+func scanListItemSummary(rows *sql.Rows, now time.Time) (ListItemsRow, error) {
+	var (
+		item            model.ItemSummary
+		thumbnailURL    sql.NullString
+		salePrice       sql.NullInt64
+		saleStartsAt    sql.NullTime
+		saleEndsAt      sql.NullTime
+		widthMM         sql.NullString
+		depthMM         sql.NullString
+		heightMM        sql.NullString
+		weightG         sql.NullInt64
+		sizeLabel       sql.NullString
+		sellerAvatarURL sql.NullString
+		sellerRatingRaw []byte
+		createdAt       time.Time
+		updatedAt       time.Time
+	)
+
+	if err := rows.Scan(
+		&item.ID,
+		&item.SellerID,
+		&item.CategoryID,
+		&item.CategoryName,
+		&item.Title,
+		&item.ItemCondition,
+		&thumbnailURL,
+		&item.BasePrice,
+		&salePrice,
+		&saleStartsAt,
+		&saleEndsAt,
+		&item.EffectivePrice,
+		&item.Visibility,
+		&item.SaleStatus,
+		&widthMM,
+		&depthMM,
+		&heightMM,
+		&weightG,
+		&sizeLabel,
+		&item.SizeSource,
+		&item.LikeCount,
+		&item.Seller.DisplayName,
+		&sellerAvatarURL,
+		&sellerRatingRaw,
+		&createdAt,
+		&updatedAt,
+	); err != nil {
+		return ListItemsRow{}, fmt.Errorf("scan item summary: %w", err)
+	}
+
+	sellerRating, err := parseDecimalBytes(sellerRatingRaw)
+	if err != nil {
+		return ListItemsRow{}, fmt.Errorf("parse seller rating_avg: %w", err)
+	}
+	wPtr, err := nullDecimalStringToFloatPtr(widthMM)
+	if err != nil {
+		return ListItemsRow{}, fmt.Errorf("parse width_mm: %w", err)
+	}
+	dPtr, err := nullDecimalStringToFloatPtr(depthMM)
+	if err != nil {
+		return ListItemsRow{}, fmt.Errorf("parse depth_mm: %w", err)
+	}
+	hPtr, err := nullDecimalStringToFloatPtr(heightMM)
+	if err != nil {
+		return ListItemsRow{}, fmt.Errorf("parse height_mm: %w", err)
+	}
+
+	item.ThumbnailURL = nullStringToPtr(thumbnailURL)
+	item.SalePrice = nullInt64ToIntPtr(salePrice)
+	_, isOnSale := model.ComputeEffectivePrice(
+		item.BasePrice,
+		item.SalePrice,
+		nullTimeToPtr(saleStartsAt),
+		nullTimeToPtr(saleEndsAt),
+		now,
+	)
+	item.IsOnSale = isOnSale
+	item.WidthMM = wPtr
+	item.DepthMM = dPtr
+	item.HeightMM = hPtr
+	item.WeightG = nullInt64ToIntPtr(weightG)
+	item.SizeLabel = nullStringToPtr(sizeLabel)
+	item.Size = model.ItemSizeSummary{
+		WidthMM:    item.WidthMM,
+		DepthMM:    item.DepthMM,
+		HeightMM:   item.HeightMM,
+		WeightG:    item.WeightG,
+		SizeLabel:  item.SizeLabel,
+		SizeSource: item.SizeSource,
+	}
+	item.Seller.ID = item.SellerID
+	item.Seller.AvatarURL = nullStringToPtr(sellerAvatarURL)
+	item.Seller.RatingAvg = sellerRating
+	item.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+	item.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+
+	return ListItemsRow{
+		Summary:   item,
+		CreatedAt: createdAt.UTC(),
+	}, nil
 }
 
 func (r *ItemRepository) Create(ctx context.Context, p CreateItemParams) error {
@@ -883,7 +1190,7 @@ func (r *ItemRepository) Update(ctx context.Context, itemID, actorUserID string,
 		ctx,
 		`INSERT INTO item_search_documents (item_id, search_text, embedding, embedding_model)
 		 VALUES (?, ?, NULL, NULL)
-		 ON DUPLICATE KEY UPDATE search_text = VALUES(search_text)`,
+		 ON DUPLICATE KEY UPDATE search_text = VALUES(search_text), embedding = NULL, embedding_model = NULL`,
 		itemID, searchText,
 	); err != nil {
 		return fmt.Errorf("upsert item_search_documents: %w", err)
@@ -938,6 +1245,97 @@ func (r *ItemRepository) SoftDelete(ctx context.Context, itemID, actorUserID str
 		return fmt.Errorf("commit tx: %w", err)
 	}
 	return nil
+}
+
+// ==========================================
+// RAG / Embedding ドキュメント操作
+// ==========================================
+
+func (r *ItemRepository) GetSearchTextByItemID(ctx context.Context, itemID string) (string, error) {
+	var searchText string
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT search_text FROM item_search_documents WHERE item_id = ?`,
+		itemID,
+	).Scan(&searchText)
+	if err != nil {
+		return "", fmt.Errorf("query item_search_documents search_text: %w", err)
+	}
+	return searchText, nil
+}
+
+func (r *ItemRepository) UpsertItemEmbedding(ctx context.Context, itemID, searchText string, embedding []float32, embeddingModel string) error {
+	embJSON, err := json.Marshal(embedding)
+	if err != nil {
+		return fmt.Errorf("marshal embedding: %w", err)
+	}
+	if _, err := r.db.ExecContext(
+		ctx,
+		`INSERT INTO item_search_documents (item_id, search_text, embedding, embedding_model)
+		 VALUES (?, ?, ?, ?)
+		 ON DUPLICATE KEY UPDATE
+			search_text = VALUES(search_text),
+			embedding = VALUES(embedding),
+			embedding_model = VALUES(embedding_model)`,
+		itemID, searchText, string(embJSON), embeddingModel,
+	); err != nil {
+		return fmt.Errorf("upsert item embedding: %w", err)
+	}
+	return nil
+}
+
+func (r *ItemRepository) ListSearchDocumentsForReindex(ctx context.Context, force bool) ([]ReindexDocumentRow, error) {
+	whereExtra := ""
+	if !force {
+		whereExtra = " AND (sd.item_id IS NULL OR sd.embedding IS NULL)"
+	}
+
+	query := `
+		SELECT
+			i.id,
+			i.title,
+			i.description,
+			c.name,
+			i.size_label,
+			sd.search_text
+		FROM items i
+		INNER JOIN categories c ON c.id = i.category_id
+		LEFT JOIN item_search_documents sd ON sd.item_id = i.id
+		WHERE i.visibility != 'deleted'` + whereExtra + `
+		ORDER BY i.created_at DESC, i.id DESC
+	`
+	rows, err := r.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("query search documents for reindex: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]ReindexDocumentRow, 0)
+	for rows.Next() {
+		var (
+			itemID       string
+			title        string
+			description  string
+			categoryName string
+			sizeLabel    sql.NullString
+			searchText   sql.NullString
+		)
+		if err := rows.Scan(&itemID, &title, &description, &categoryName, &sizeLabel, &searchText); err != nil {
+			return nil, fmt.Errorf("scan reindex document: %w", err)
+		}
+		st := strings.TrimSpace(searchText.String)
+		if !searchText.Valid || st == "" {
+			st = buildItemSearchText(title, description, categoryName, nullStringToPtr(sizeLabel))
+		}
+		out = append(out, ReindexDocumentRow{
+			ItemID:     itemID,
+			SearchText: st,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate reindex documents: %w", err)
+	}
+	return out, nil
 }
 
 func buildItemSearchText(title, description, categoryName string, sizeLabel *string) string {

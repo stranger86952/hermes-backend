@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -22,18 +21,16 @@ import (
 )
 
 const (
-	maxAIImagesPerRequest = 4
-	maxChatHistoryCount   = 12
-	maxToolCallRounds     = 3
+	maxAIChatMessageLength   = 4000
+	maxCustomInstructionsLen = 2000
+	maxAttachedImagesPerTurn = 4
+	maxChatHistoryMessages   = 12
+	maxToolCallRounds        = 4
 )
 
-var (
-	compareObjectPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,50}$`)
-	itemPathPattern      = regexp.MustCompile(`^/items/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:[/?#]|$)`)
-	dynamicAllowedPaths  = regexp.MustCompile(`^/(items|orders|negotiations)/[0-9a-fA-F-]{36}$`)
-)
+var itemDetailPathRegex = regexp.MustCompile(`^/items/([0-9a-fA-F-]{36})$`)
 
-// ItemSearcher は商品検索・詳細取得を抽象化するインターフェース（Phase 5 でハイブリッド検索へ差し替え可能）。
+// ItemSearcher は商品検索・詳細参照を抽象化するインターフェース。
 type ItemSearcher interface {
 	List(ctx context.Context, in ListItemsInput) (*model.ItemListResponse, error)
 	GetDetail(ctx context.Context, itemID, viewerUserID string) (*model.ItemDetailResponse, error)
@@ -45,11 +42,17 @@ type WishlistManager interface {
 	DeleteWishlist(ctx context.Context, userID, itemID string) error
 }
 
+// AgentTaskCreator は自律エージェントタスク登録を抽象化するインターフェース。
+type AgentTaskCreator interface {
+	CreateTask(ctx context.Context, userID string, req model.CreateAgentTaskRequest) (*model.AgentTask, error)
+}
+
 type AIService struct {
-	aiRepo      *repository.AIRepository
-	gemini      *ai.GeminiClient
-	itemSearch  ItemSearcher
-	wishlistMgr WishlistManager
+	aiRepo       *repository.AIRepository
+	gemini       *ai.GeminiClient
+	itemSearch   ItemSearcher
+	wishlistMgr  WishlistManager
+	agentCreator AgentTaskCreator
 }
 
 func NewAIService(
@@ -57,17 +60,19 @@ func NewAIService(
 	gemini *ai.GeminiClient,
 	itemSearch ItemSearcher,
 	wishlistMgr WishlistManager,
+	agentCreator AgentTaskCreator,
 ) *AIService {
 	return &AIService{
-		aiRepo:      aiRepo,
-		gemini:      gemini,
-		itemSearch:  itemSearch,
-		wishlistMgr: wishlistMgr,
+		aiRepo:       aiRepo,
+		gemini:       gemini,
+		itemSearch:   itemSearch,
+		wishlistMgr:  wishlistMgr,
+		agentCreator: agentCreator,
 	}
 }
 
 // ==========================================
-// AI設定
+// 1. AI設定 GET / PATCH
 // ==========================================
 
 func (s *AIService) GetSettings(ctx context.Context, userID string) (*model.AISettings, error) {
@@ -87,8 +92,8 @@ func (s *AIService) UpdateSettings(ctx context.Context, userID string, req model
 			params.CustomInstructions = model.Optional[string]{Set: true, Null: true}
 		} else {
 			v := strings.TrimSpace(req.CustomInstructions.Value)
-			if utf8.RuneCountInString(v) > 2000 {
-				fieldErrors["customInstructions"] = "カスタム指示は2000文字以内で入力してください。"
+			if utf8.RuneCountInString(v) > maxCustomInstructionsLen {
+				fieldErrors["customInstructions"] = "customInstructionsは2000文字以内で入力してください。"
 			} else if v == "" {
 				params.CustomInstructions = model.Optional[string]{Set: true, Null: true}
 			} else {
@@ -102,8 +107,8 @@ func (s *AIService) UpdateSettings(ctx context.Context, userID string, req model
 			fieldErrors["defaultCompareObject"] = "defaultCompareObjectはnullにできません。"
 		} else {
 			v := strings.TrimSpace(req.DefaultCompareObject.Value)
-			if !compareObjectPattern.MatchString(v) {
-				fieldErrors["defaultCompareObject"] = "defaultCompareObjectの形式が不正です。"
+			if n := utf8.RuneCountInString(v); n == 0 || n > 50 {
+				fieldErrors["defaultCompareObject"] = "defaultCompareObjectは1文字以上50文字以内で指定してください。"
 			} else {
 				params.DefaultCompareObject = model.Optional[string]{Set: true, Value: v}
 			}
@@ -112,7 +117,7 @@ func (s *AIService) UpdateSettings(ctx context.Context, userID string, req model
 
 	if req.AllowAutoWishlist.Set {
 		if req.AllowAutoWishlist.Null {
-			fieldErrors["allowAutoWishlist"] = "allowAutoWishlistはnullにできません。"
+			fieldErrors["allowAutoWishlist"] = "allowAutoWishlistは真偽値で指定してください。"
 		} else {
 			params.AllowAutoWishlist = req.AllowAutoWishlist
 		}
@@ -120,7 +125,7 @@ func (s *AIService) UpdateSettings(ctx context.Context, userID string, req model
 
 	if req.AllowAutoNegotiation.Set {
 		if req.AllowAutoNegotiation.Null {
-			fieldErrors["allowAutoNegotiation"] = "allowAutoNegotiationはnullにできません。"
+			fieldErrors["allowAutoNegotiation"] = "allowAutoNegotiationは真偽値で指定してください。"
 		} else {
 			params.AllowAutoNegotiation = req.AllowAutoNegotiation
 		}
@@ -128,15 +133,17 @@ func (s *AIService) UpdateSettings(ctx context.Context, userID string, req model
 
 	if req.AllowAutoPurchase.Set {
 		if req.AllowAutoPurchase.Null {
-			fieldErrors["allowAutoPurchase"] = "allowAutoPurchaseはnullにできません。"
+			fieldErrors["allowAutoPurchase"] = "allowAutoPurchaseは真偽値で指定してください。"
 		} else {
 			params.AllowAutoPurchase = req.AllowAutoPurchase
 		}
 	}
 
 	if req.MaxAutoPurchasePrice.Set {
-		if req.MaxAutoPurchasePrice.Null || req.MaxAutoPurchasePrice.Value < 0 {
+		if req.MaxAutoPurchasePrice.Null {
 			fieldErrors["maxAutoPurchasePrice"] = "maxAutoPurchasePriceは0以上の整数で指定してください。"
+		} else if req.MaxAutoPurchasePrice.Value < 0 || req.MaxAutoPurchasePrice.Value > 10000000 {
+			fieldErrors["maxAutoPurchasePrice"] = "maxAutoPurchasePriceは0〜10000000の範囲で指定してください。"
 		} else {
 			params.MaxAutoPurchasePrice = req.MaxAutoPurchasePrice
 		}
@@ -154,7 +161,7 @@ func (s *AIService) UpdateSettings(ctx context.Context, userID string, req model
 }
 
 // ==========================================
-// セッション履歴
+// 2. セッション・履歴一覧
 // ==========================================
 
 func (s *AIService) ListSessions(ctx context.Context, userID string) (*model.AISessionListResponse, error) {
@@ -166,27 +173,25 @@ func (s *AIService) ListSessions(ctx context.Context, userID string) (*model.AIS
 }
 
 func (s *AIService) ListSessionMessages(ctx context.Context, sessionID, userID string) (*model.AIMessageListResponse, error) {
-	id := strings.TrimSpace(sessionID)
-	if id == "" {
-		return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeAISessionNotFound, "チャットセッションが見つかりません。", nil)
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeAISessionNotFound, "AIチャットセッションが見つかりません。", nil)
 	}
 
-	session, err := s.aiRepo.FindSessionByID(ctx, id, userID)
+	session, err := s.aiRepo.FindSessionByID(ctx, sessionID, userID)
 	if err != nil {
 		if errors.Is(err, repository.ErrAISessionNotFound) {
-			return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeAISessionNotFound, "チャットセッションが見つかりません。", nil)
+			return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeAISessionNotFound, "AIチャットセッションが見つかりません。", nil)
 		}
 		if errors.Is(err, repository.ErrAISessionForbidden) {
-			return nil, model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "このチャットセッションを閲覧する権限がありません。", nil)
+			return nil, model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "このAIチャットセッションを閲覧する権限がありません。", nil)
 		}
 		return nil, model.WrapInternalError(err)
 	}
 
-	messages, err := s.aiRepo.ListMessagesBySession(ctx, id)
+	messages, err := s.aiRepo.ListMessagesBySession(ctx, session.ID)
 	if err != nil {
 		return nil, model.WrapInternalError(err)
 	}
-
 	return &model.AIMessageListResponse{
 		Session: *session,
 		Items:   messages,
@@ -194,354 +199,296 @@ func (s *AIService) ListSessionMessages(ctx context.Context, sessionID, userID s
 }
 
 // ==========================================
-// 出品時AIサイズ推定（POST /api/v1/ai/estimate-size）
+// 3. 出品時 AI サイズ推定 POST /api/v1/ai/estimate-size
 // ==========================================
-
-type listingDraftEstimate struct {
-	model.EstimateSizeResponse
-	SuggestedCategoryID *uint32 `json:"suggestedCategoryId"`
-	SuggestedPrice      *int    `json:"suggestedPrice"`
-}
 
 func (s *AIService) EstimateSize(ctx context.Context, req model.EstimateSizeRequest) (*model.EstimateSizeResponse, error) {
 	if !s.gemini.IsConfigured() {
-		return nil, model.NewAppError(http.StatusServiceUnavailable, model.ErrCodeAIUnavailable, "AI機能が現在利用できません（GEMINI_API_KEY未設定）。", nil)
+		return nil, model.NewAppError(http.StatusServiceUnavailable, model.ErrCodeAIUnavailable, "AI機能が現在利用できません（GEMINI_API_KEY が未設定です）。", nil)
 	}
 
 	fieldErrors := map[string]any{}
-	title := strings.TrimSpace(req.Title)
-	desc := strings.TrimSpace(req.Description)
-	imageURLs := cleanImageURLs(req.ImageUrls, fieldErrors)
-
-	if len(imageURLs) == 0 && title == "" && desc == "" {
-		fieldErrors["input"] = "画像（imageUrls）または商品名・説明文のいずれかを指定してください。"
+	imageURLs := sanitizeImageURLs(req.ImageUrls, fieldErrors)
+	if len(imageURLs) == 0 && strings.TrimSpace(req.Title) == "" && strings.TrimSpace(req.Description) == "" {
+		fieldErrors["imageUrls"] = "画像URLまたは商品名・説明文のいずれかを指定してください。"
 	}
 	if len(fieldErrors) > 0 {
 		return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "入力内容を確認してください。", fieldErrors)
 	}
 
-	categories, err := s.aiRepo.ListCategoriesForPrompt(ctx)
-	if err != nil {
-		return nil, model.WrapInternalError(err)
+	categoryHint := ""
+	if req.CategoryID != nil {
+		if cats, err := s.aiRepo.ListCategoriesForPrompt(ctx); err == nil {
+			for _, c := range cats {
+				if c.ID == *req.CategoryID {
+					categoryHint = c.Name
+					break
+				}
+			}
+		}
 	}
 
-	draft, err := s.runSizeAndDraftEstimation(ctx, imageURLs, title, desc, req.CategoryID, categories)
-	if err != nil {
-		return nil, err
-	}
-	return &draft.EstimateSizeResponse, nil
+	return s.estimateSizeInternal(ctx, imageURLs, req.Title, req.Description, categoryHint)
 }
 
-func (s *AIService) runSizeAndDraftEstimation(
-	ctx context.Context,
-	imageURLs []string,
-	title, description string,
-	categoryID *uint32,
-	categories []repository.PromptCategory,
-) (*listingDraftEstimate, error) {
+func (s *AIService) estimateSizeInternal(ctx context.Context, imageURLs []string, title, description, categoryName string) (*model.EstimateSizeResponse, error) {
 	parts := make([]ai.Part, 0, len(imageURLs)+1)
-
 	loadedImages := 0
 	for _, u := range imageURLs {
-		inline, err := s.gemini.LoadImageAsInlineData(ctx, u)
+		blob, err := s.gemini.LoadImageAsInlineData(ctx, u)
 		if err != nil {
-			log.Printf("estimate-size skip image %s: %v", u, err)
+			log.Printf("estimate-size image load skipped (%s): %v", u, err)
 			continue
 		}
-		parts = append(parts, ai.Part{InlineData: inline})
+		parts = append(parts, ai.Part{InlineData: blob})
 		loadedImages++
 	}
-	if len(imageURLs) > 0 && loadedImages == 0 && title == "" && description == "" {
-		return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "指定された画像を読み込めませんでした。URLを確認してください。", nil)
-	}
 
-	var catLines []string
-	selectedCatName := ""
-	for _, c := range categories {
-		catLines = append(catLines, fmt.Sprintf("- %d: %s", c.ID, c.Name))
-		if categoryID != nil && *categoryID == c.ID {
-			selectedCatName = c.Name
-		}
-	}
+	promptText := fmt.Sprintf(
+		`あなたはフリマアプリ「Hermes」の出品支援AIです。
+提供された商品画像（%d枚）およびヒント情報から、商品の外寸（ミリメートル）、重量（グラム）、適切な出品タイトル・商品説明文を現実的に推定し、必ず指定JSON形式のみで出力してください。
 
-	var prompt strings.Builder
-	prompt.WriteString("フリマアプリの出品補助として、提供された商品画像や情報から商品の実寸（ミリメートル単位）と出品案を推定し、指定されたJSON形式で出力してください。\n")
-	if title != "" {
-		prompt.WriteString("商品名・メモ: " + title + "\n")
-	}
-	if description != "" {
-		prompt.WriteString("商品説明・補足: " + description + "\n")
-	}
-	if selectedCatName != "" {
-		prompt.WriteString(fmt.Sprintf("指定カテゴリ: %s (ID=%d)\n", selectedCatName, *categoryID))
-	}
-	if len(catLines) > 0 {
-		prompt.WriteString("利用可能なカテゴリ一覧:\n" + strings.Join(catLines, "\n") + "\n")
-	}
-	prompt.WriteString("注意:\n")
-	prompt.WriteString("- widthMm（幅）, depthMm（奥行/厚み）, heightMm（高さ）は必ず正の実数（mm）で現実的な推定値を返してください。\n")
-	prompt.WriteString("- weightG は推定重量（グラム整数、不明なら null）。\n")
-	prompt.WriteString("- sizeLabel は「A4相当」「Mサイズ」「コンパクト」等の短い目安表記（不要なら null）。\n")
-	prompt.WriteString("- confidence は high / medium / low のいずれか。\n")
-	prompt.WriteString("- reasoning, suggestedTitle, suggestedDescription は自然な日本語で記述してください。\n")
-	prompt.WriteString("- suggestedCategoryId は最も適切なカテゴリID（整数）、suggestedPrice は一般的な中古目安価格（円・整数）。\n")
+ヒント情報:
+- 商品名ヒント: %s
+- カテゴリヒント: %s
+- 説明ヒント: %s
 
-	parts = append(parts, ai.Part{Text: prompt.String()})
+出力JSONスキーマ:
+{
+  "widthMm": number,        // 幅(mm) 例: 180
+  "depthMm": number,        // 奥行(mm) 例: 25
+  "heightMm": number,       // 高さ(mm) 例: 250
+  "weightG": integer,       // 重量(g) 例: 420
+  "sizeLabel": string,      // 例: "A5判", "Mサイズ", "幅18cm×高さ25cm"
+  "confidence": string,     // "high" | "medium" | "low"
+  "reasoning": string,      // 推定根拠を日本語1〜2文で簡潔に
+  "suggestedTitle": string, // 出品に使える自然な日本語商品名（40文字以内）
+  "suggestedDescription": string // 出品に使える丁寧な日本語説明文（150文字以内）
+}`,
+		loadedImages,
+		nonEmptyOrNone(title),
+		nonEmptyOrNone(categoryName),
+		nonEmptyOrNone(description),
+	)
+	parts = append(parts, ai.Part{Text: promptText})
 
 	temp := 0.2
 	resp, err := s.gemini.GenerateContent(ctx, ai.GenerateContentRequest{
-		Contents: []ai.Content{{Role: "user", Parts: parts}},
+		Contents: []ai.Content{
+			{Role: "user", Parts: parts},
+		},
 		GenerationConfig: &ai.GenerationConfig{
 			Temperature:      &temp,
 			ResponseMimeType: "application/json",
-			ResponseSchema:   estimateSizeResponseSchema(),
 		},
 	})
 	if err != nil {
-		if errors.Is(err, ai.ErrAPIKeyNotConfigured) {
-			return nil, model.NewAppError(http.StatusServiceUnavailable, model.ErrCodeAIUnavailable, "AI機能が現在利用できません。", nil)
-		}
-		log.Printf("gemini estimate-size error: %v", err)
-		return nil, model.NewAppError(http.StatusBadGateway, model.ErrCodeAIUpstreamError, "AIサイズ推定の呼び出しに失敗しました。", nil)
+		log.Printf("gemini estimate-size failed: %v", err)
+		return nil, model.NewAppError(http.StatusBadGateway, model.ErrCodeAIUpstreamError, "AIによるサイズ推定に失敗しました。時間をおいて再度お試しください。", nil)
 	}
 
-	rawJSON := extractJSONText(ai.ExtractText(resp))
-	var parsed listingDraftEstimate
-	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
-		log.Printf("gemini estimate-size invalid json (%v): %s", err, rawJSON)
-		return nil, model.NewAppError(http.StatusBadGateway, model.ErrCodeAIUpstreamError, "AIサイズ推定結果の解析に失敗しました。", nil)
+	rawJSON := extractJSONBlock(ai.ExtractText(resp))
+	var out model.EstimateSizeResponse
+	if err := json.Unmarshal([]byte(rawJSON), &out); err != nil {
+		log.Printf("gemini estimate-size invalid json: %v (raw=%s)", err, rawJSON)
+		return nil, model.NewAppError(http.StatusBadGateway, model.ErrCodeAIUpstreamError, "AIの推定結果を解析できませんでした。", nil)
 	}
 
-	normalizeEstimate(&parsed, title, description)
-	return &parsed, nil
-}
-
-func estimateSizeResponseSchema() map[string]any {
-	return map[string]any{
-		"type": "OBJECT",
-		"properties": map[string]any{
-			"widthMm":              map[string]any{"type": "NUMBER"},
-			"depthMm":              map[string]any{"type": "NUMBER"},
-			"heightMm":             map[string]any{"type": "NUMBER"},
-			"weightG":              map[string]any{"type": "INTEGER", "nullable": true},
-			"sizeLabel":            map[string]any{"type": "STRING", "nullable": true},
-			"confidence":           map[string]any{"type": "STRING", "enum": []string{"high", "medium", "low"}},
-			"reasoning":            map[string]any{"type": "STRING"},
-			"suggestedTitle":       map[string]any{"type": "STRING"},
-			"suggestedDescription": map[string]any{"type": "STRING"},
-			"suggestedCategoryId":  map[string]any{"type": "INTEGER", "nullable": true},
-			"suggestedPrice":       map[string]any{"type": "INTEGER", "nullable": true},
-		},
-		"required": []string{
-			"widthMm", "depthMm", "heightMm", "confidence", "reasoning", "suggestedTitle", "suggestedDescription",
-		},
-	}
-}
-
-func normalizeEstimate(est *listingDraftEstimate, fallbackTitle, fallbackDesc string) {
-	est.WidthMM = roundOneDecimal(clampPositive(est.WidthMM, 150))
-	est.DepthMM = roundOneDecimal(clampPositive(est.DepthMM, 50))
-	est.HeightMM = roundOneDecimal(clampPositive(est.HeightMM, 200))
-
-	if est.WeightG != nil && *est.WeightG <= 0 {
-		est.WeightG = nil
-	}
-	if est.SizeLabel != nil {
-		v := strings.TrimSpace(*est.SizeLabel)
-		if v == "" {
-			est.SizeLabel = nil
-		} else {
-			est.SizeLabel = &v
-		}
-	}
-	switch strings.ToLower(strings.TrimSpace(est.Confidence)) {
+	switch out.Confidence {
 	case "high", "medium", "low":
-		est.Confidence = strings.ToLower(strings.TrimSpace(est.Confidence))
 	default:
-		est.Confidence = "low"
+		out.Confidence = "medium"
 	}
-	est.Reasoning = strings.TrimSpace(est.Reasoning)
-	if est.Reasoning == "" {
-		est.Reasoning = "一般的な同等品のサイズを目安に推定しました。"
+	if out.WidthMM < 0 {
+		out.WidthMM = 0
 	}
-	est.SuggestedTitle = strings.TrimSpace(est.SuggestedTitle)
-	if est.SuggestedTitle == "" {
-		est.SuggestedTitle = fallbackTitle
+	if out.DepthMM < 0 {
+		out.DepthMM = 0
 	}
-	est.SuggestedDescription = strings.TrimSpace(est.SuggestedDescription)
-	if est.SuggestedDescription == "" {
-		est.SuggestedDescription = fallbackDesc
+	if out.HeightMM < 0 {
+		out.HeightMM = 0
 	}
-	if est.SuggestedPrice != nil && *est.SuggestedPrice <= 0 {
-		est.SuggestedPrice = nil
+	if out.WeightG != nil && *out.WeightG <= 0 {
+		out.WeightG = nil
 	}
+	if out.SizeLabel != nil && strings.TrimSpace(*out.SizeLabel) == "" {
+		out.SizeLabel = nil
+	}
+	return &out, nil
 }
 
 // ==========================================
-// AI単一窓口チャット（POST /api/v1/ai/chat）
+// 4. AI 単一窓口チャット POST /api/v1/ai/chat
 // ==========================================
 
 func (s *AIService) Chat(ctx context.Context, userID string, req model.AIChatRequest) (*model.AIChatResponse, error) {
 	if !s.gemini.IsConfigured() {
-		return nil, model.NewAppError(http.StatusServiceUnavailable, model.ErrCodeAIUnavailable, "AI機能が現在利用できません（GEMINI_API_KEY未設定）。", nil)
+		return nil, model.NewAppError(http.StatusServiceUnavailable, model.ErrCodeAIUnavailable, "AI機能が現在利用できません（GEMINI_API_KEY が未設定です）。", nil)
 	}
 
 	fieldErrors := map[string]any{}
-	imageURLs := cleanImageURLs(req.ImageUrls, fieldErrors)
+	messageText := strings.TrimSpace(req.Message)
+	attachedImages := sanitizeImageURLs(req.ImageUrls, fieldErrors)
 
-	msgText := strings.TrimSpace(req.Message)
-	if msgText == "" && len(imageURLs) > 0 {
-		msgText = "添付した画像の内容を確認してください。"
+	if messageText == "" && len(attachedImages) == 0 {
+		fieldErrors["message"] = "メッセージまたは画像を入力してください。"
 	}
-	if n := utf8.RuneCountInString(msgText); n == 0 || n > 4000 {
-		fieldErrors["message"] = "メッセージは1文字以上4000文字以内で入力してください。"
+	if utf8.RuneCountInString(messageText) > maxAIChatMessageLength {
+		fieldErrors["message"] = "メッセージは4000文字以内で入力してください。"
 	}
 	if len(fieldErrors) > 0 {
 		return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "入力内容を確認してください。", fieldErrors)
 	}
 
-	// 1. セッション解決（新規作成 or 所有者検証）
-	var sessionID string
-	if req.SessionID == nil || strings.TrimSpace(*req.SessionID) == "" {
-		sessionID = uuid.NewString()
-		title := truncateRunes(msgText, 30)
-		if _, err := s.aiRepo.CreateSession(ctx, sessionID, userID, &title); err != nil {
+	// 1. セッション取得または新規作成
+	var (
+		session *model.AISession
+		err     error
+	)
+	if req.SessionID != nil && strings.TrimSpace(*req.SessionID) != "" {
+		session, err = s.aiRepo.FindSessionByID(ctx, strings.TrimSpace(*req.SessionID), userID)
+		if err != nil {
+			if errors.Is(err, repository.ErrAISessionNotFound) {
+				return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeAISessionNotFound, "AIチャットセッションが見つかりません。", nil)
+			}
+			if errors.Is(err, repository.ErrAISessionForbidden) {
+				return nil, model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "このAIチャットセッションへアクセスする権限がありません。", nil)
+			}
 			return nil, model.WrapInternalError(err)
 		}
 	} else {
-		sessionID = strings.TrimSpace(*req.SessionID)
-		if _, err := s.aiRepo.FindSessionByID(ctx, sessionID, userID); err != nil {
-			if errors.Is(err, repository.ErrAISessionNotFound) {
-				return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeAISessionNotFound, "チャットセッションが見つかりません。", nil)
-			}
-			if errors.Is(err, repository.ErrAISessionForbidden) {
-				return nil, model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "このチャットセッションへアクセスする権限がありません。", nil)
-			}
+		titleSeed := messageText
+		if titleSeed == "" {
+			titleSeed = "画像からの相談"
+		}
+		title := truncateRunes(titleSeed, 40)
+		session, err = s.aiRepo.CreateSession(ctx, uuid.NewString(), userID, &title)
+		if err != nil {
 			return nil, model.WrapInternalError(err)
 		}
 	}
 
-	// 2. 直近履歴を取得してから最新ユーザー発言を保存
-	recentHistory, err := s.aiRepo.ListRecentMessagesBySession(ctx, sessionID, maxChatHistoryCount)
-	if err != nil {
-		return nil, model.WrapInternalError(err)
-	}
-
-	if err := s.aiRepo.CreateMessage(ctx, repository.CreateAIMessageParams{
-		ID:                uuid.NewString(),
-		SessionID:         sessionID,
-		Role:              "user",
-		Content:           msgText,
-		AttachedImageURLs: imageURLs,
-	}); err != nil {
-		return nil, model.WrapInternalError(err)
-	}
-
-	// 3. コンテキスト収集（AI設定・カテゴリ・閲覧中商品）
+	// 2. ユーザーの AI 設定・過去履歴・カテゴリ・閲覧中商品コンテキストを収集
 	settings, err := s.aiRepo.GetOrCreateSettings(ctx, userID)
 	if err != nil {
 		return nil, model.WrapInternalError(err)
 	}
-	categories, err := s.aiRepo.ListCategoriesForPrompt(ctx)
+
+	history, err := s.aiRepo.ListRecentMessagesBySession(ctx, session.ID, maxChatHistoryMessages)
 	if err != nil {
 		return nil, model.WrapInternalError(err)
 	}
 
+	categories, _ := s.aiRepo.ListCategoriesForPrompt(ctx)
+
+	currentPath := strings.TrimSpace(req.CurrentPath)
 	var currentItem *model.ItemDetailResponse
-	if itemID := extractItemIDFromPath(req.CurrentPath); itemID != "" {
-		if detail, detailErr := s.itemSearch.GetDetail(ctx, itemID, userID); detailErr == nil {
+	if m := itemDetailPathRegex.FindStringSubmatch(currentPath); len(m) == 2 && s.itemSearch != nil {
+		if detail, dErr := s.itemSearch.GetDetail(ctx, m[1], userID); dErr == nil {
 			currentItem = detail
 		}
 	}
 
-	systemPrompt := buildChatSystemPrompt(settings, categories, req.CurrentPath, currentItem)
+	// 3. ユーザー発話を DB に保存
+	storedUserText := messageText
+	if storedUserText == "" {
+		storedUserText = "（画像を送信しました）"
+	}
+	if err := s.aiRepo.CreateMessage(ctx, repository.CreateAIMessageParams{
+		ID:                uuid.NewString(),
+		SessionID:         session.ID,
+		Role:              "user",
+		Content:           storedUserText,
+		AttachedImageURLs: attachedImages,
+	}); err != nil {
+		return nil, model.WrapInternalError(err)
+	}
 
-	// 4. Gemini 入力 Contents を組み立て（直近履歴＋最新ユーザー発話＋添付画像）
-	contents := make([]ai.Content, 0, len(recentHistory)+1)
-	for _, h := range recentHistory {
+	// 4. Gemini 会話コンテキスト構築
+	contents := make([]ai.Content, 0, len(history)+1)
+	for _, h := range history {
 		role := "user"
 		if h.Role == "assistant" {
 			role = "model"
 		}
-		text := strings.TrimSpace(h.Content)
-		if text == "" {
-			continue
-		}
 		contents = append(contents, ai.Content{
 			Role:  role,
-			Parts: []ai.Part{{Text: text}},
+			Parts: []ai.Part{{Text: h.Content}},
 		})
 	}
 
-	latestParts := make([]ai.Part, 0, len(imageURLs)+1)
-	for _, u := range imageURLs {
-		inline, imgErr := s.gemini.LoadImageAsInlineData(ctx, u)
+	curParts := make([]ai.Part, 0, len(attachedImages)+1)
+	for _, u := range attachedImages {
+		blob, imgErr := s.gemini.LoadImageAsInlineData(ctx, u)
 		if imgErr != nil {
-			log.Printf("ai chat skip image %s: %v", u, imgErr)
+			log.Printf("ai chat image load skipped (%s): %v", u, imgErr)
 			continue
 		}
-		latestParts = append(latestParts, ai.Part{InlineData: inline})
+		curParts = append(curParts, ai.Part{InlineData: blob})
 	}
-	latestParts = append(latestParts, ai.Part{Text: msgText})
-	contents = append(contents, ai.Content{
-		Role:  "user",
-		Parts: latestParts,
-	})
+	userTurnPrompt := storedUserText
+	if len(attachedImages) > 0 {
+		userTurnPrompt += fmt.Sprintf("\n\n[添付画像URL一覧: %s]", strings.Join(attachedImages, ", "))
+	}
+	curParts = append(curParts, ai.Part{Text: userTurnPrompt})
+	contents = append(contents, ai.Content{Role: "user", Parts: curParts})
 
-	// 5. Gemini Function Calling ループ（最大3回）
+	systemInstruction := buildChatSystemInstruction(settings, categories, currentPath, currentItem)
 	tools := buildChatTools()
-	toolCallsLog := make([]model.AIToolCallRecord, 0)
+
+	// 5. Function Calling ループ
+	toolLogs := make([]model.AIToolCallRecord, 0)
 	uiActions := make([]model.UIAction, 0)
+	var finalReply string
 
 	execCtx := &toolExecContext{
-		userID:      userID,
-		settings:    settings,
-		categories:  categories,
-		currentItem: currentItem,
-		imageURLs:   imageURLs,
+		userID:         userID,
+		settings:       settings,
+		currentPath:    currentPath,
+		currentItem:    currentItem,
+		attachedImages: attachedImages,
 	}
 
-	var assistantText string
 	temp := 0.3
-
 	for round := 0; round < maxToolCallRounds; round++ {
-		resp, callErr := s.gemini.GenerateContent(ctx, ai.GenerateContentRequest{
-			SystemInstruction: &ai.Content{Parts: []ai.Part{{Text: systemPrompt}}},
+		gemResp, gErr := s.gemini.GenerateContent(ctx, ai.GenerateContentRequest{
+			SystemInstruction: &ai.Content{Parts: []ai.Part{{Text: systemInstruction}}},
 			Contents:          contents,
 			Tools:             tools,
 			GenerationConfig:  &ai.GenerationConfig{Temperature: &temp},
 		})
-		if callErr != nil {
-			log.Printf("gemini chat error (round=%d): %v", round, callErr)
-			return nil, model.NewAppError(http.StatusBadGateway, model.ErrCodeAIUpstreamError, "AI応答の生成に失敗しました。時間をおいて再度お試しください。", nil)
+		if gErr != nil {
+			log.Printf("gemini chat round %d failed: %v", round, gErr)
+			return nil, model.NewAppError(http.StatusBadGateway, model.ErrCodeAIUpstreamError, "AIとの通信に失敗しました。時間をおいて再度お試しください。", nil)
 		}
 
-		calls := ai.ExtractFunctionCalls(resp)
+		calls := ai.ExtractFunctionCalls(gemResp)
 		if len(calls) == 0 {
-			assistantText = ai.ExtractText(resp)
+			finalReply = strings.TrimSpace(ai.ExtractText(gemResp))
 			break
 		}
 
-		// モデル応答（thoughtSignature 含む）をそのまま次ターン履歴に追加
-		modelContent := resp.Candidates[0].Content
-		if modelContent.Role == "" {
-			modelContent.Role = "model"
+		if len(gemResp.Candidates) > 0 {
+			modelContent := gemResp.Candidates[0].Content
+			if modelContent.Role == "" {
+				modelContent.Role = "model"
+			}
+			contents = append(contents, modelContent)
 		}
-		contents = append(contents, modelContent)
 
 		responseParts := make([]ai.Part, 0, len(calls))
 		for _, fc := range calls {
-			result, producedActions := s.executeTool(ctx, execCtx, fc.Name, fc.Args)
-			toolCallsLog = append(toolCallsLog, model.AIToolCallRecord{
+			resultMap, actions := s.executeTool(ctx, execCtx, fc.Name, fc.Args)
+			toolLogs = append(toolLogs, model.AIToolCallRecord{
 				Name:   fc.Name,
 				Args:   fc.Args,
-				Result: result,
+				Result: resultMap,
 			})
-			uiActions = append(uiActions, producedActions...)
+			uiActions = append(uiActions, actions...)
 			responseParts = append(responseParts, ai.Part{
 				FunctionResponse: &ai.FunctionResponse{
 					Name:     fc.Name,
-					Response: result,
+					Response: resultMap,
 				},
 			})
 		}
@@ -552,101 +499,109 @@ func (s *AIService) Chat(ctx context.Context, userID string, req model.AIChatReq
 		})
 	}
 
-	// ツール呼び出し上限に達してまだ応答本文がない場合は、ツール無しで最終テキスト生成
-	if assistantText == "" && len(toolCallsLog) > 0 {
-		resp, callErr := s.gemini.GenerateContent(ctx, ai.GenerateContentRequest{
-			SystemInstruction: &ai.Content{Parts: []ai.Part{{Text: systemPrompt}}},
-			Contents:          contents,
-			GenerationConfig:  &ai.GenerationConfig{Temperature: &temp},
-		})
-		if callErr == nil {
-			assistantText = ai.ExtractText(resp)
+	if finalReply == "" {
+		if len(uiActions) > 0 {
+			finalReply = "ご要望に合わせて画面をご用意しました。内容をご確認ください。"
+		} else {
+			finalReply = "申し訳ありません、うまく回答を生成できませんでした。もう少し具体的に教えていただけますか？"
 		}
 	}
 
-	if strings.TrimSpace(assistantText) == "" {
-		assistantText = buildFallbackAssistantMessage(uiActions)
-	}
-
-	// 6. アシスタント応答を保存
+	// 6. アシスタント応答を DB へ保存
 	if err := s.aiRepo.CreateMessage(ctx, repository.CreateAIMessageParams{
 		ID:        uuid.NewString(),
-		SessionID: sessionID,
+		SessionID: session.ID,
 		Role:      "assistant",
-		Content:   assistantText,
-		ToolCalls: toolCallsLog,
+		Content:   finalReply,
+		ToolCalls: toolLogs,
 		UIActions: uiActions,
 	}); err != nil {
 		return nil, model.WrapInternalError(err)
 	}
 
 	return &model.AIChatResponse{
-		SessionID: sessionID,
-		Message:   assistantText,
+		SessionID: session.ID,
+		Message:   finalReply,
 		UIActions: uiActions,
 	}, nil
 }
 
 // ==========================================
-// ツール定義・実行ロジック（7ツール）
+// ツール定義・実行
 // ==========================================
 
 type toolExecContext struct {
-	userID      string
-	settings    *model.AISettings
-	categories  []repository.PromptCategory
-	currentItem *model.ItemDetailResponse
-	imageURLs   []string
+	userID         string
+	settings       *model.AISettings
+	currentPath    string
+	currentItem    *model.ItemDetailResponse
+	attachedImages []string
 }
 
-func buildChatSystemPrompt(
+func buildChatSystemInstruction(
 	settings *model.AISettings,
 	categories []repository.PromptCategory,
 	currentPath string,
 	currentItem *model.ItemDetailResponse,
 ) string {
 	var b strings.Builder
-	b.WriteString("あなたはフリマアプリ「Hermes」の単一AIアシスタントです。\n")
-	b.WriteString("ユーザーの要望に応じて適切なツールを呼び出し、商品検索・画面案内・実寸サイズ比較・出品下書き作成・ウィッシュリスト管理・値下げ交渉提案を支援します。\n\n")
-	b.WriteString("【応答ルール】\n")
-	b.WriteString("- 簡潔で丁寧な自然な日本語で応答してください。\n")
-	b.WriteString("- 内部のツール名、UUID、JSONキー、BM25やRAGなどの技術用語をユーザー向け本文へ決して露出させないでください。\n")
-	b.WriteString("- 確認が必要な操作（値下げ交渉オファーの提案、出品フォーム入力案の作成）を行った場合は、画面の確認カードから内容を確認のうえ実行できる旨を短く案内してください。\n")
-	b.WriteString("- 商品検索を依頼されたら必ず search_items を呼び出してください。\n")
-	b.WriteString("- サイズ比較を依頼されたら必ず open_size_compare を呼び出してください。\n\n")
+	b.WriteString(`あなたはフリマアプリ「Hermes」の単一AI窓口アシスタントです。
+ユーザーは商品検索・出品準備・サイズ比較・ウィッシュリスト管理・価格交渉・自律エージェント設定・画面移動をすべて自然な日本語であなたに依頼します。
 
-	if settings != nil {
-		b.WriteString(fmt.Sprintf("【ユーザーAI設定】\n- デフォルト比較対象: %s\n", settings.DefaultCompareObject))
-		if settings.CustomInstructions != nil && strings.TrimSpace(*settings.CustomInstructions) != "" {
-			b.WriteString("- ユーザーカスタム指示: " + strings.TrimSpace(*settings.CustomInstructions) + "\n")
-		}
-		b.WriteString("\n")
-	}
+# 行動指針
+1. 簡潔・丁寧・実務的な日本語で回答する。不要な装飾や過度な絵文字は避ける。
+2. ユーザーが具体的な操作（探す・出品する・サイズ比較する・画面を開く・ウィッシュリスト操作・交渉提案・エージェント登録）を求めている場合は、必ず適切なツールを呼び出してUIアクションを返す。
+3. 画面移動先のルール（navigate_page の path 選択基準）:
+   - /settings: 住所・郵便番号・プロフィール編集・決済情報・通知設定・AI設定・自動購入上限設定
+   - /mypage: 出品中/購入履歴・残高・評価の確認
+   - /items/new: 新規出品
+   - /wishlists: ウィッシュリスト一覧
+   - /negotiations: 価格交渉一覧
+   - /orders: 取引一覧
+   - /agents: 自律探索エージェント管理
+   - /notifications: 通知一覧
+   - /items: 商品一覧
+4. 購入確定・交渉オファー送信などの金銭・外部影響がある操作は勝手に行わず、必ず提案または確認UI（CONFIRM_ACTION）経由にする。
+5. 出品相談で画像URLが添付されている場合は prepare_listing_draft を積極的に呼び出し、サイズ推定結果と下書きをフォームへ入力する。
+6. ユーザーが「今の商品のサイズを比較して」「A4ノートと比べて」などと言った場合は open_size_compare を呼び出す。
+`)
 
 	if len(categories) > 0 {
-		b.WriteString("【カテゴリ一覧（id: 名称）】\n")
+		b.WriteString("\n# カテゴリ一覧（categoryId 選択参考）\n")
+		parts := make([]string, 0, len(categories))
 		for _, c := range categories {
-			b.WriteString(fmt.Sprintf("- %d: %s\n", c.ID, c.Name))
+			parts = append(parts, fmt.Sprintf("%d:%s", c.ID, c.Name))
+		}
+		b.WriteString(strings.Join(parts, ", ") + "\n")
+	}
+
+	if settings != nil {
+		b.WriteString("\n# ユーザー設定\n")
+		b.WriteString(fmt.Sprintf("- デフォルトサイズ比較対象: %s\n", settings.DefaultCompareObject))
+		b.WriteString(fmt.Sprintf("- 自動ウィッシュリスト許可: %v / 自動交渉許可: %v / 自動購入許可: %v (上限 ¥%d)\n",
+			settings.AllowAutoWishlist, settings.AllowAutoNegotiation, settings.AllowAutoPurchase, settings.MaxAutoPurchasePrice))
+		if settings.CustomInstructions != nil && strings.TrimSpace(*settings.CustomInstructions) != "" {
+			b.WriteString("- ユーザーからのカスタム指示:\n")
+			b.WriteString(*settings.CustomInstructions + "\n")
+		}
+	}
+
+	if currentPath != "" {
+		b.WriteString(fmt.Sprintf("\n# 現在の閲覧画面\n- パス: %s\n", currentPath))
+	}
+	if currentItem != nil {
+		b.WriteString(fmt.Sprintf(
+			"- 閲覧中商品: ID=%s, タイトル=「%s」, 現在価格=¥%d, 状態=%s, 販売状況=%s",
+			currentItem.ID, currentItem.Title, currentItem.EffectivePrice, currentItem.ItemCondition, currentItem.SaleStatus,
+		))
+		if currentItem.WidthMM != nil || currentItem.DepthMM != nil || currentItem.HeightMM != nil {
+			b.WriteString(fmt.Sprintf(", 寸法(mm)=幅%s×奥行%s×高さ%s",
+				formatOptionalFloat(currentItem.WidthMM),
+				formatOptionalFloat(currentItem.DepthMM),
+				formatOptionalFloat(currentItem.HeightMM),
+			))
 		}
 		b.WriteString("\n")
-	}
-
-	if p := strings.TrimSpace(currentPath); p != "" {
-		b.WriteString("【現在の閲覧画面パス】\n- " + p + "\n")
-	}
-
-	if currentItem != nil {
-		b.WriteString("【現在閲覧中の商品（ユーザーが「この商品」「これ」と言った場合はこの itemId を使うこと）】\n")
-		b.WriteString(fmt.Sprintf("- itemId: %s\n", currentItem.ID))
-		b.WriteString(fmt.Sprintf("- 商品名: %s\n", currentItem.Title))
-		b.WriteString(fmt.Sprintf("- カテゴリ: %s (ID=%d)\n", currentItem.Category.Name, currentItem.CategoryID))
-		b.WriteString(fmt.Sprintf("- 現在価格: ¥%d（販売状態: %s, 商品の状態: %s）\n", currentItem.EffectivePrice, currentItem.SaleStatus, currentItem.ItemCondition))
-		if currentItem.WidthMM != nil && currentItem.DepthMM != nil && currentItem.HeightMM != nil {
-			b.WriteString(fmt.Sprintf("- 登録済み実寸: 幅%.1fmm × 奥行%.1fmm × 高さ%.1fmm\n", *currentItem.WidthMM, *currentItem.DepthMM, *currentItem.HeightMM))
-		} else {
-			b.WriteString("- 登録済み実寸: 未登録（open_size_compare 実行時に自動推定可能）\n")
-		}
-		b.WriteString("- 説明抜粋: " + truncateRunes(currentItem.Description, 200) + "\n")
 	}
 
 	return b.String()
@@ -658,93 +613,98 @@ func buildChatTools() []ai.Tool {
 			FunctionDeclarations: []ai.FunctionDeclaration{
 				{
 					Name:        "search_items",
-					Description: "商品を検索し、検索結果一覧画面への遷移とおすすめ商品カード表示を行う。",
+					Description: "条件に合う商品をBM25×擬似RAGのハイブリッド検索で検索し、検索画面への遷移と候補商品カード表示を行う。",
 					Parameters: map[string]any{
 						"type": "OBJECT",
 						"properties": map[string]any{
 							"query":      map[string]any{"type": "STRING", "description": "検索キーワード"},
-							"categoryId": map[string]any{"type": "INTEGER", "description": "カテゴリID"},
+							"categoryId": map[string]any{"type": "INTEGER", "description": "カテゴリID（任意）"},
 							"minPrice":   map[string]any{"type": "INTEGER", "description": "最低価格（円）"},
 							"maxPrice":   map[string]any{"type": "INTEGER", "description": "最高価格（円）"},
-							"saleStatus": map[string]any{"type": "STRING", "enum": []string{"on_sale", "sold", "all"}, "description": "販売状態フィルタ（デフォルト on_sale）"},
+							"saleStatus": map[string]any{"type": "STRING", "enum": []string{"on_sale", "sold", "all"}, "description": "販売ステータス（デフォルト on_sale）"},
 						},
 					},
 				},
 				{
 					Name:        "navigate_page",
-					Description: "アプリ内の指定ページへ画面遷移する。",
+					Description: "アプリ内の指定ページへ遷移する。住所・プロフィール・AI設定変更は /settings、購入/出品履歴は /mypage を指定する。",
 					Parameters: map[string]any{
 						"type": "OBJECT",
 						"properties": map[string]any{
-							"path":   map[string]any{"type": "STRING", "description": "遷移先パス（/items, /sell, /negotiations, /wishlists, /orders, /mypage, /agents 等）"},
-							"reason": map[string]any{"type": "STRING", "description": "ユーザー向け遷移案内テキスト"},
+							"path":         map[string]any{"type": "STRING", "enum": []string{"/", "/items", "/items/new", "/mypage", "/orders", "/negotiations", "/wishlists", "/agents", "/notifications", "/settings"}},
+							"announcement": map[string]any{"type": "STRING", "description": "画面上部のアナウンス文言（日本語・簡潔）"},
 						},
-						"required": []string{"path", "reason"},
+						"required": []string{"path"},
 					},
 				},
 				{
 					Name:        "open_size_compare",
-					Description: "指定した商品の実寸サイズ比較ビューを開く。寸法未登録の商品でも自動推定して比較表示する。",
+					Description: "商品の実寸サイズを身近な日用品（A4ノート・500mlペットボトル・スマートフォン等）と並べて視覚比較する画面を開く。",
 					Parameters: map[string]any{
 						"type": "OBJECT",
 						"properties": map[string]any{
-							"itemId":          map[string]any{"type": "STRING", "description": "対象商品のUUID"},
-							"referenceObject": map[string]any{"type": "STRING", "description": "比較対象オブジェクトID（例: a4_paper, smartphone, pet_bottle_500ml, credit_card, laptop_13inch）"},
+							"itemId":        map[string]any{"type": "STRING", "description": "比較対象の商品ID（閲覧中商品の場合は省略可）"},
+							"compareObject": map[string]any{"type": "STRING", "description": "比較対象オブジェクト名（例: A4ノート, 500mlペットボトル, スマートフォン）"},
 						},
-						"required": []string{"itemId"},
 					},
 				},
 				{
 					Name:        "prepare_listing_draft",
-					Description: "添付画像や説明メモから商品のサイズ・タイトル・説明・カテゴリを推定し、出品フォームの下書き確認カードを提示する。",
+					Description: "出品画面を開き、商品名・説明文・価格・推定サイズなどの下書きをフォームに自動入力する。画像がある場合はサイズ推定も実行する。",
 					Parameters: map[string]any{
 						"type": "OBJECT",
 						"properties": map[string]any{
+							"title":         map[string]any{"type": "STRING", "description": "商品名案"},
+							"description":   map[string]any{"type": "STRING", "description": "商品説明案"},
+							"basePrice":     map[string]any{"type": "INTEGER", "description": "出品価格案（円）"},
+							"categoryId":    map[string]any{"type": "INTEGER", "description": "カテゴリID案"},
+							"itemCondition": map[string]any{"type": "STRING", "description": "商品状態案（例: 目立った傷や汚れなし）"},
 							"imageUrls": map[string]any{
 								"type":        "ARRAY",
 								"items":       map[string]any{"type": "STRING"},
-								"description": "商品画像のURL一覧（省略時はユーザーが添付した画像を使用）",
+								"description": "添付画像URL一覧",
 							},
-							"note": map[string]any{"type": "STRING", "description": "商品名や状態などの補足メモ"},
 						},
 					},
 				},
 				{
 					Name:        "manage_wishlist",
-					Description: "対象商品をウィッシュリストへ追加または削除する。",
+					Description: "商品をウィッシュリストに追加または削除する。",
 					Parameters: map[string]any{
 						"type": "OBJECT",
 						"properties": map[string]any{
-							"action": map[string]any{"type": "STRING", "enum": []string{"add", "remove"}, "description": "操作種別"},
-							"itemId": map[string]any{"type": "STRING", "description": "対象商品のUUID"},
-							"note":   map[string]any{"type": "STRING", "description": "追加時のメモ（任意）"},
+							"action": map[string]any{"type": "STRING", "enum": []string{"add", "remove"}},
+							"itemId": map[string]any{"type": "STRING", "description": "対象の商品ID（閲覧中商品の場合は省略可）"},
+							"note":   map[string]any{"type": "STRING", "description": "ウィッシュリスト用メモ（任意）"},
 						},
-						"required": []string{"action", "itemId"},
+						"required": []string{"action"},
 					},
 				},
 				{
 					Name:        "propose_negotiation",
-					Description: "販売中商品への値下げ交渉オファー案を作成し、送信前の確認カードをユーザーへ提示する。",
+					Description: "出品者への値下げ交渉オファー案を作成し、ユーザーに送信確認（CONFIRM_ACTION）を提示する。勝手には送信しない。",
 					Parameters: map[string]any{
 						"type": "OBJECT",
 						"properties": map[string]any{
-							"itemId":        map[string]any{"type": "STRING", "description": "対象商品のUUID"},
+							"itemId":        map[string]any{"type": "STRING", "description": "交渉対象の商品ID（閲覧中商品の場合は省略可）"},
 							"proposedPrice": map[string]any{"type": "INTEGER", "description": "希望購入価格（円）"},
-							"message":       map[string]any{"type": "STRING", "description": "出品者へ送る丁寧な交渉メッセージ案"},
+							"messageBody":   map[string]any{"type": "STRING", "description": "出品者への丁寧な交渉メッセージ案"},
 						},
-						"required": []string{"itemId", "proposedPrice", "message"},
+						"required": []string{"proposedPrice", "messageBody"},
 					},
 				},
 				{
 					Name:        "create_agent_task",
-					Description: "定期実行の自動探索エージェント登録を受け付ける。",
+					Description: "定期実行の自動探索エージェントを登録し、エージェント管理画面へ案内する。",
 					Parameters: map[string]any{
 						"type": "OBJECT",
 						"properties": map[string]any{
-							"name":        map[string]any{"type": "STRING", "description": "エージェントタスク名"},
-							"searchQuery": map[string]any{"type": "STRING", "description": "監視する検索キーワード"},
-							"maxPrice":    map[string]any{"type": "INTEGER", "description": "希望上限価格（円）"},
-							"actionMode":  map[string]any{"type": "STRING", "enum": []string{"notify", "wishlist", "negotiate", "purchase"}, "description": "発見時の動作モード"},
+							"name":                   map[string]any{"type": "STRING", "description": "エージェントタスク名"},
+							"searchQuery":            map[string]any{"type": "STRING", "description": "監視する検索キーワード"},
+							"categoryId":             map[string]any{"type": "INTEGER", "description": "カテゴリID（任意）"},
+							"maxPrice":               map[string]any{"type": "INTEGER", "description": "希望上限価格（円・任意）"},
+							"actionMode":             map[string]any{"type": "STRING", "enum": []string{"notify_only", "add_wishlist", "negotiate", "auto_buy"}, "description": "発見時の動作モード（デフォルト notify_only）"},
+							"targetNegotiationPrice": map[string]any{"type": "INTEGER", "description": "negotiate モード時の希望交渉価格（円・任意）"},
 						},
 						"required": []string{"name", "searchQuery"},
 					},
@@ -754,12 +714,7 @@ func buildChatTools() []ai.Tool {
 	}
 }
 
-func (s *AIService) executeTool(
-	ctx context.Context,
-	ec *toolExecContext,
-	name string,
-	args map[string]any,
-) (map[string]any, []model.UIAction) {
+func (s *AIService) executeTool(ctx context.Context, ec *toolExecContext, name string, args map[string]any) (map[string]any, []model.UIAction) {
 	switch name {
 	case "search_items":
 		return s.toolSearchItems(ctx, ec, args)
@@ -774,9 +729,9 @@ func (s *AIService) executeTool(
 	case "propose_negotiation":
 		return s.toolProposeNegotiation(ctx, ec, args)
 	case "create_agent_task":
-		return s.toolCreateAgentTask(args)
+		return s.toolCreateAgentTask(ctx, ec, args)
 	default:
-		return map[string]any{"error": "unknown tool"}, nil
+		return map[string]any{"error": "unknown tool: " + name}, nil
 	}
 }
 
@@ -805,7 +760,7 @@ func (s *AIService) toolSearchItems(ctx context.Context, ec *toolExecContext, ar
 
 	listResp, err := s.itemSearch.List(ctx, ListItemsInput{
 		Query:         queryStr,
-		SearchMode:    "sql",
+		SearchMode:    "hybrid",
 		CategoryID:    categoryID,
 		MinPrice:      minPrice,
 		MaxPrice:      maxPrice,
@@ -817,7 +772,9 @@ func (s *AIService) toolSearchItems(ctx context.Context, ec *toolExecContext, ar
 		return map[string]any{"error": "商品検索に失敗しました。"}, nil
 	}
 
-	urlQuery := map[string]string{}
+	urlQuery := map[string]string{
+		"searchMode": "hybrid",
+	}
 	var descParts []string
 	if queryStr != "" {
 		urlQuery["q"] = queryStr
@@ -888,218 +845,196 @@ func (s *AIService) toolSearchItems(ctx context.Context, ec *toolExecContext, ar
 
 func (s *AIService) toolNavigatePage(args map[string]any) (map[string]any, []model.UIAction) {
 	path := strings.TrimSpace(getArgString(args, "path"))
-	reason := strings.TrimSpace(getArgString(args, "reason"))
-	if !isAllowedNavigatePath(path) {
-		return map[string]any{"error": "指定された遷移先パスは許可されていません。"}, nil
+	allowed := map[string]string{
+		"/":              "トップ画面を表示しています",
+		"/items":         "商品一覧を表示しています",
+		"/items/new":     "出品画面を表示しています",
+		"/mypage":        "マイページを表示しています",
+		"/orders":        "取引一覧を表示しています",
+		"/negotiations":  "価格交渉一覧を表示しています",
+		"/wishlists":     "ウィッシュリストを表示しています",
+		"/agents":        "自動探索エージェント設定を表示しています",
+		"/notifications": "通知一覧を表示しています",
+		"/settings":      "設定画面を表示しています",
 	}
-	if reason == "" {
-		reason = "指定された画面を表示しています"
+	defaultMsg, ok := allowed[path]
+	if !ok {
+		return map[string]any{"error": "指定された遷移先は無効です。"}, nil
 	}
 
-	action := model.UIAction{
-		Type:          "NAVIGATE",
-		ExecutionMode: "auto",
-		Announcement:  reason,
-		Payload: map[string]any{
-			"path": path,
+	announcement := strings.TrimSpace(getArgString(args, "announcement"))
+	if announcement == "" {
+		announcement = defaultMsg
+	}
+
+	actions := []model.UIAction{
+		{
+			Type:          "NAVIGATE",
+			ExecutionMode: "auto",
+			Announcement:  announcement,
+			Payload:       map[string]any{"path": path},
 		},
 	}
-	return map[string]any{"ok": true, "path": path}, []model.UIAction{action}
+	return map[string]any{"ok": true, "path": path}, actions
 }
 
 func (s *AIService) toolOpenSizeCompare(ctx context.Context, ec *toolExecContext, args map[string]any) (map[string]any, []model.UIAction) {
 	itemID := strings.TrimSpace(getArgString(args, "itemId"))
+	var target *model.ItemDetailResponse
 	if itemID == "" && ec.currentItem != nil {
+		target = ec.currentItem
 		itemID = ec.currentItem.ID
-	}
-	if itemID == "" {
-		return map[string]any{"error": "比較する商品が特定できませんでした。商品ページを開くか対象商品を指定してください。"}, nil
-	}
-
-	detail, err := s.itemSearch.GetDetail(ctx, itemID, ec.userID)
-	if err != nil {
-		return map[string]any{"error": "対象商品が見つかりませんでした。"}, nil
-	}
-
-	refObj := strings.TrimSpace(getArgString(args, "referenceObject"))
-	if refObj == "" || !compareObjectPattern.MatchString(refObj) {
-		if ec.settings != nil && ec.settings.DefaultCompareObject != "" {
-			refObj = ec.settings.DefaultCompareObject
-		} else {
-			refObj = "a4_paper"
+	} else if itemID != "" {
+		detail, err := s.itemSearch.GetDetail(ctx, itemID, ec.userID)
+		if err != nil {
+			return map[string]any{"error": "対象商品が見つかりませんでした。"}, nil
 		}
+		target = detail
+	}
+	if target == nil {
+		return map[string]any{"error": "サイズ比較する商品IDが特定できませんでした。商品詳細ページを開いた状態でお試しください。"}, nil
 	}
 
-	var mainImageURL string
-	if len(detail.Images) > 0 {
-		mainImageURL = detail.Images[0].ImageURL
+	compareObj := strings.TrimSpace(getArgString(args, "compareObject"))
+	if compareObj == "" && ec.settings != nil {
+		compareObj = ec.settings.DefaultCompareObject
 	}
-
-	var (
-		widthMM     float64
-		depthMM     float64
-		heightMM    float64
-		sizeLabel   any = nil
-		isEstimated     = false
-	)
-	if detail.SizeLabel != nil {
-		sizeLabel = *detail.SizeLabel
-	}
-
-	if detail.WidthMM != nil && detail.DepthMM != nil && detail.HeightMM != nil {
-		widthMM = *detail.WidthMM
-		depthMM = *detail.DepthMM
-		heightMM = *detail.HeightMM
-	} else {
-		// 寸法未登録の商品でも画像・タイトルから自動推定して比較ビューを開けるようにする
-		var imgInputs []string
-		if mainImageURL != "" {
-			imgInputs = []string{mainImageURL}
-		}
-		catID := detail.CategoryID
-		est, estErr := s.runSizeAndDraftEstimation(ctx, imgInputs, detail.Title, detail.Description, &catID, ec.categories)
-		if estErr == nil && est != nil {
-			widthMM = est.WidthMM
-			depthMM = est.DepthMM
-			heightMM = est.HeightMM
-			if est.SizeLabel != nil {
-				sizeLabel = *est.SizeLabel
-			}
-			isEstimated = true
-		} else {
-			widthMM, depthMM, heightMM = 150, 50, 200
-			isEstimated = true
-		}
-	}
-
-	action := model.UIAction{
-		Type:          "OPEN_SIZE_COMPARE",
-		ExecutionMode: "auto",
-		Announcement:  fmt.Sprintf("「%s」のサイズ比較ビューを表示しています", detail.Title),
-		Payload: map[string]any{
-			"itemId":          detail.ID,
-			"itemTitle":       detail.Title,
-			"imageUrl":        mainImageURL,
-			"widthMm":         widthMM,
-			"depthMm":         depthMM,
-			"heightMm":        heightMM,
-			"sizeLabel":       sizeLabel,
-			"isEstimated":     isEstimated,
-			"referenceObject": refObj,
-		},
-	}
-
-	return map[string]any{
-		"ok":              true,
-		"itemTitle":       detail.Title,
-		"widthMm":         widthMM,
-		"depthMm":         depthMM,
-		"heightMm":        heightMM,
-		"isEstimated":     isEstimated,
-		"referenceObject": refObj,
-	}, []model.UIAction{action}
-}
-
-func (s *AIService) toolPrepareListingDraft(ctx context.Context, ec *toolExecContext, args map[string]any) (map[string]any, []model.UIAction) {
-	note := strings.TrimSpace(getArgString(args, "note"))
-	argURLs := getArgStringSlice(args, "imageUrls")
-	if len(argURLs) == 0 {
-		argURLs = ec.imageURLs
-	}
-
-	fieldErrors := map[string]any{}
-	imageURLs := cleanImageURLs(argURLs, fieldErrors)
-	if len(fieldErrors) > 0 || (len(imageURLs) == 0 && note == "") {
-		return map[string]any{"error": "出品下書きを作成するための商品画像または説明メモが必要です。"}, nil
-	}
-
-	est, err := s.runSizeAndDraftEstimation(ctx, imageURLs, note, "", nil, ec.categories)
-	if err != nil {
-		return map[string]any{"error": "商品情報とサイズの推定に失敗しました。"}, nil
+	if compareObj == "" {
+		compareObj = "A4ノート"
 	}
 
 	payload := map[string]any{
-		"title":       est.SuggestedTitle,
-		"description": est.SuggestedDescription,
-		"widthMm":     est.WidthMM,
-		"depthMm":     est.DepthMM,
-		"heightMm":    est.HeightMM,
-		"sizeSource":  "ai_estimated",
-		"imageUrls":   imageURLs,
-	}
-	if est.SuggestedCategoryID != nil {
-		payload["categoryId"] = *est.SuggestedCategoryID
-	}
-	if est.SuggestedPrice != nil {
-		payload["basePrice"] = *est.SuggestedPrice
-	}
-	if est.WeightG != nil {
-		payload["weightG"] = *est.WeightG
-	}
-	if est.SizeLabel != nil {
-		payload["sizeLabel"] = *est.SizeLabel
+		"itemId":        target.ID,
+		"itemTitle":     target.Title,
+		"compareObject": compareObj,
+		"widthMm":       target.WidthMM,
+		"depthMm":       target.DepthMM,
+		"heightMm":      target.HeightMM,
+		"weightG":       target.WeightG,
+		"sizeLabel":     target.SizeLabel,
 	}
 
-	action := model.UIAction{
-		Type:          "FILL_LISTING_FORM",
-		ExecutionMode: "confirm",
-		Announcement:  "出品フォームの下書き案を作成しました",
-		Payload:       payload,
+	actions := []model.UIAction{
+		{
+			Type:          "OPEN_SIZE_COMPARE",
+			ExecutionMode: "auto",
+			Announcement:  fmt.Sprintf("「%s」のサイズを%sと比較しています", target.Title, compareObj),
+			Payload:       payload,
+		},
+	}
+	return map[string]any{"ok": true, "sizeCompare": payload}, actions
+}
+
+func (s *AIService) toolPrepareListingDraft(ctx context.Context, ec *toolExecContext, args map[string]any) (map[string]any, []model.UIAction) {
+	title := strings.TrimSpace(getArgString(args, "title"))
+	description := strings.TrimSpace(getArgString(args, "description"))
+	condition := strings.TrimSpace(getArgString(args, "itemCondition"))
+
+	imageURLs := getArgStringSlice(args, "imageUrls")
+	if len(imageURLs) == 0 && len(ec.attachedImages) > 0 {
+		imageURLs = ec.attachedImages
 	}
 
-	return map[string]any{
-		"ok":          true,
-		"title":       est.SuggestedTitle,
-		"widthMm":     est.WidthMM,
-		"depthMm":     est.DepthMM,
-		"heightMm":    est.HeightMM,
-		"confidence":  est.Confidence,
-		"reasoning":   est.Reasoning,
-		"imageCounts": len(imageURLs),
-	}, []model.UIAction{action}
+	draft := map[string]any{}
+	if title != "" {
+		draft["title"] = title
+	}
+	if description != "" {
+		draft["description"] = description
+	}
+	if v, ok := getArgInt(args, "basePrice"); ok && v > 0 {
+		draft["basePrice"] = v
+	}
+	if v, ok := getArgInt(args, "categoryId"); ok && v > 0 {
+		draft["categoryId"] = v
+	}
+	if condition != "" {
+		draft["itemCondition"] = condition
+	}
+	if len(imageURLs) > 0 {
+		draft["imageUrls"] = imageURLs
+	}
+
+	if len(imageURLs) > 0 || title != "" {
+		if est, err := s.estimateSizeInternal(ctx, imageURLs, title, description, ""); err == nil && est != nil {
+			if est.WidthMM > 0 {
+				draft["widthMm"] = est.WidthMM
+			}
+			if est.DepthMM > 0 {
+				draft["depthMm"] = est.DepthMM
+			}
+			if est.HeightMM > 0 {
+				draft["heightMm"] = est.HeightMM
+			}
+			if est.WeightG != nil {
+				draft["weightG"] = *est.WeightG
+			}
+			if est.SizeLabel != nil && strings.TrimSpace(*est.SizeLabel) != "" {
+				draft["sizeLabel"] = *est.SizeLabel
+			}
+			draft["sizeSource"] = "ai_estimated"
+			if _, ok := draft["title"]; !ok && strings.TrimSpace(est.SuggestedTitle) != "" {
+				draft["title"] = est.SuggestedTitle
+			}
+			if _, ok := draft["description"]; !ok && strings.TrimSpace(est.SuggestedDescription) != "" {
+				draft["description"] = est.SuggestedDescription
+			}
+		}
+	}
+
+	actions := []model.UIAction{
+		{
+			Type:          "FILL_LISTING_FORM",
+			ExecutionMode: "auto",
+			Announcement:  "出品フォームに下書きを入力しました。内容を確認して出品できます",
+			Payload: map[string]any{
+				"path":  "/items/new",
+				"draft": draft,
+			},
+		},
+	}
+
+	return map[string]any{"ok": true, "draft": draft}, actions
 }
 
 func (s *AIService) toolManageWishlist(ctx context.Context, ec *toolExecContext, args map[string]any) (map[string]any, []model.UIAction) {
-	act := strings.TrimSpace(getArgString(args, "action"))
+	action := strings.TrimSpace(getArgString(args, "action"))
 	itemID := strings.TrimSpace(getArgString(args, "itemId"))
 	if itemID == "" && ec.currentItem != nil {
 		itemID = ec.currentItem.ID
 	}
 	if itemID == "" {
-		return map[string]any{"error": "対象商品が特定できませんでした。"}, nil
+		return map[string]any{"error": "対象の商品IDが指定されていません。"}, nil
 	}
 
-	switch act {
+	switch action {
 	case "add":
 		var notePtr *string
-		if note := strings.TrimSpace(getArgString(args, "note")); note != "" {
-			notePtr = &note
+		if n := strings.TrimSpace(getArgString(args, "note")); n != "" {
+			notePtr = &n
 		}
-		entry, _, err := s.wishlistMgr.UpsertWishlistWithSource(ctx, ec.userID, itemID, "ai", nil, notePtr)
-		if err != nil {
+		if _, _, err := s.wishlistMgr.UpsertWishlistWithSource(ctx, ec.userID, itemID, "ai_chat", nil, notePtr); err != nil {
 			return map[string]any{"error": "ウィッシュリストへの追加に失敗しました。"}, nil
 		}
-		action := model.UIAction{
-			Type:          "SHOW_TOAST",
-			ExecutionMode: "auto",
-			Payload: map[string]any{
-				"message": fmt.Sprintf("「%s」をウィッシュリストに追加しました。", entry.Item.Title),
+		return map[string]any{"ok": true, "action": "add", "itemId": itemID}, []model.UIAction{
+			{
+				Type:          "SHOW_TOAST",
+				ExecutionMode: "auto",
+				Payload:       map[string]any{"message": "ウィッシュリストに追加しました。"},
 			},
 		}
-		return map[string]any{"ok": true, "action": "add", "itemTitle": entry.Item.Title}, []model.UIAction{action}
 
 	case "remove":
 		if err := s.wishlistMgr.DeleteWishlist(ctx, ec.userID, itemID); err != nil {
 			return map[string]any{"error": "ウィッシュリストからの削除に失敗しました。"}, nil
 		}
-		action := model.UIAction{
-			Type:          "SHOW_TOAST",
-			ExecutionMode: "auto",
-			Payload: map[string]any{
-				"message": "ウィッシュリストから削除しました。",
+		return map[string]any{"ok": true, "action": "remove", "itemId": itemID}, []model.UIAction{
+			{
+				Type:          "SHOW_TOAST",
+				ExecutionMode: "auto",
+				Payload:       map[string]any{"message": "ウィッシュリストから削除しました。"},
 			},
 		}
-		return map[string]any{"ok": true, "action": "remove"}, []model.UIAction{action}
 
 	default:
 		return map[string]any{"error": "actionは add または remove を指定してください。"}, nil
@@ -1108,99 +1043,122 @@ func (s *AIService) toolManageWishlist(ctx context.Context, ec *toolExecContext,
 
 func (s *AIService) toolProposeNegotiation(ctx context.Context, ec *toolExecContext, args map[string]any) (map[string]any, []model.UIAction) {
 	itemID := strings.TrimSpace(getArgString(args, "itemId"))
+	var target *model.ItemDetailResponse
 	if itemID == "" && ec.currentItem != nil {
+		target = ec.currentItem
 		itemID = ec.currentItem.ID
+	} else if itemID != "" {
+		if detail, err := s.itemSearch.GetDetail(ctx, itemID, ec.userID); err == nil {
+			target = detail
+		}
 	}
+	if target == nil {
+		return map[string]any{"error": "交渉対象の商品が見つかりませんでした。"}, nil
+	}
+
 	proposedPrice, ok := getArgInt(args, "proposedPrice")
-	message := strings.TrimSpace(getArgString(args, "message"))
-
-	if itemID == "" {
-		return map[string]any{"error": "交渉対象の商品が特定できませんでした。"}, nil
-	}
 	if !ok || proposedPrice <= 0 {
-		return map[string]any{"error": "希望価格は1円以上の整数で指定してください。"}, nil
+		return map[string]any{"error": "希望価格を正の整数で指定してください。"}, nil
+	}
+	messageBody := strings.TrimSpace(getArgString(args, "messageBody"))
+	if messageBody == "" {
+		messageBody = fmt.Sprintf("はじめまして。こちらの商品を¥%dでお譲りいただくことは可能でしょうか？", proposedPrice)
 	}
 
-	detail, err := s.itemSearch.GetDetail(ctx, itemID, ec.userID)
-	if err != nil {
-		return map[string]any{"error": "対象商品が見つかりませんでした。"}, nil
-	}
-	if detail.SellerID == ec.userID {
-		return map[string]any{"error": "自分が出品した商品には交渉オファーを送れません。"}, nil
-	}
-	if detail.SaleStatus != "on_sale" {
-		return map[string]any{"error": "この商品は現在販売中ではないため交渉できません。"}, nil
+	payload := map[string]any{
+		"actionKind":    "send_negotiation_offer",
+		"itemId":        target.ID,
+		"itemTitle":     target.Title,
+		"currentPrice":  target.EffectivePrice,
+		"proposedPrice": proposedPrice,
+		"messageBody":   messageBody,
 	}
 
-	if message == "" {
-		message = fmt.Sprintf("はじめまして。こちらの商品を ¥%d でお譲りいただくことは可能でしょうか？ご検討よろしくお願いいたします。", proposedPrice)
-	}
-
-	action := model.UIAction{
-		Type:          "CONFIRM_ACTION",
-		ExecutionMode: "confirm",
-		Announcement:  fmt.Sprintf("「%s」への ¥%d 交渉オファー案を作成しました", detail.Title, proposedPrice),
-		Payload: map[string]any{
-			"actionType":    "SEND_NEGOTIATION_OFFER",
-			"title":         fmt.Sprintf("¥%d で値下げ交渉オファーを送信", proposedPrice),
-			"description":   fmt.Sprintf("「%s」（現在価格 ¥%d）の出品者へ ¥%d のオファーを送信します。", detail.Title, detail.EffectivePrice, proposedPrice),
-			"itemId":        detail.ID,
-			"itemTitle":     detail.Title,
-			"proposedPrice": proposedPrice,
-			"message":       message,
+	actions := []model.UIAction{
+		{
+			Type:          "CONFIRM_ACTION",
+			ExecutionMode: "confirm_required",
+			Announcement:  fmt.Sprintf("「%s」の出品者へ¥%dの交渉オファー案を作成しました", target.Title, proposedPrice),
+			Payload:       payload,
 		},
 	}
 
-	return map[string]any{
-		"ok":            true,
-		"itemTitle":     detail.Title,
-		"currentPrice":  detail.EffectivePrice,
-		"proposedPrice": proposedPrice,
-	}, []model.UIAction{action}
+	return map[string]any{"ok": true, "proposal": payload}, actions
 }
 
-func (s *AIService) toolCreateAgentTask(args map[string]any) (map[string]any, []model.UIAction) {
+func (s *AIService) toolCreateAgentTask(ctx context.Context, ec *toolExecContext, args map[string]any) (map[string]any, []model.UIAction) {
+	if s.agentCreator == nil {
+		return map[string]any{"error": "エージェント登録機能が利用できません。"}, nil
+	}
+
 	name := strings.TrimSpace(getArgString(args, "name"))
 	query := strings.TrimSpace(getArgString(args, "searchQuery"))
-	action := model.UIAction{
-		Type:          "NAVIGATE",
-		ExecutionMode: "auto",
-		Announcement:  "自動探索エージェント画面へ移動しています",
-		Payload: map[string]any{
-			"path": "/agents",
+	if name == "" && query != "" {
+		name = truncateRunes(query, 30) + "の自動探索"
+	}
+	actionMode := NormalizeAgentActionMode(getArgString(args, "actionMode"))
+	if actionMode == "" {
+		actionMode = "notify_only"
+	}
+
+	filters := &model.AgentFilterConditions{}
+	if v, ok := getArgInt(args, "categoryId"); ok && v > 0 {
+		u := uint32(v)
+		filters.CategoryID = &u
+	}
+	if v, ok := getArgInt(args, "maxPrice"); ok && v >= 0 {
+		filters.MaxPrice = &v
+	}
+
+	var targetNegPrice *int
+	if v, ok := getArgInt(args, "targetNegotiationPrice"); ok && v > 0 {
+		targetNegPrice = &v
+	}
+
+	task, err := s.agentCreator.CreateTask(ctx, ec.userID, model.CreateAgentTaskRequest{
+		Name:                   name,
+		SearchQuery:            query,
+		FilterConditions:       filters,
+		ActionMode:             actionMode,
+		TargetNegotiationPrice: targetNegPrice,
+	})
+	if err != nil {
+		return map[string]any{"error": "エージェントタスクの登録に失敗しました。"}, nil
+	}
+
+	actions := []model.UIAction{
+		{
+			Type:          "NAVIGATE",
+			ExecutionMode: "auto",
+			Announcement:  fmt.Sprintf("自動探索エージェント「%s」を登録し、管理画面を表示しています", task.Name),
+			Payload: map[string]any{
+				"path": "/agents",
+			},
+		},
+		{
+			Type:          "SHOW_TOAST",
+			ExecutionMode: "auto",
+			Payload: map[string]any{
+				"message": fmt.Sprintf("自動探索エージェント「%s」を登録しました。", task.Name),
+			},
 		},
 	}
+
 	return map[string]any{
-		"status":      "coming_soon",
-		"message":     "自動探索エージェント登録機能は現在準備中です。エージェント画面へ案内しました。",
-		"name":        name,
-		"searchQuery": query,
-	}, []model.UIAction{action}
+		"ok":         true,
+		"taskId":     task.ID,
+		"name":       task.Name,
+		"actionMode": task.ActionMode,
+	}, actions
 }
 
 // ==========================================
 // ヘルパー関数
 // ==========================================
 
-func isAllowedNavigatePath(path string) bool {
-	switch path {
-	case "/", "/items", "/sell", "/negotiations", "/wishlists", "/orders", "/mypage", "/agents", "/settings", "/notifications":
-		return true
-	}
-	return dynamicAllowedPaths.MatchString(path)
-}
-
-func extractItemIDFromPath(currentPath string) string {
-	m := itemPathPattern.FindStringSubmatch(strings.TrimSpace(currentPath))
-	if len(m) >= 2 {
-		return m[1]
-	}
-	return ""
-}
-
-func cleanImageURLs(raw []string, fieldErrors map[string]any) []string {
-	if len(raw) > maxAIImagesPerRequest {
-		fieldErrors["imageUrls"] = fmt.Sprintf("画像は最大%d枚まで指定できます。", maxAIImagesPerRequest)
+func sanitizeImageURLs(raw []string, fieldErrors map[string]any) []string {
+	if len(raw) > maxAttachedImagesPerTurn {
+		fieldErrors["imageUrls"] = fmt.Sprintf("画像は最大%d枚まで指定できます。", maxAttachedImagesPerTurn)
 		return nil
 	}
 	out := make([]string, 0, len(raw))
@@ -1210,7 +1168,7 @@ func cleanImageURLs(raw []string, fieldErrors map[string]any) []string {
 			continue
 		}
 		if len(trimmed) > 2048 || !isSafeImageURL(trimmed) {
-			fieldErrors["imageUrls"] = "imageUrlsには http://, https://, または / で始まる有効なURLを指定してください。"
+			fieldErrors["imageUrls"] = "画像URLは http://, https://, または / で始まる有効なURLを指定してください。"
 			return nil
 		}
 		out = append(out, trimmed)
@@ -1218,104 +1176,91 @@ func cleanImageURLs(raw []string, fieldErrors map[string]any) []string {
 	return out
 }
 
-func getArgString(args map[string]any, key string) string {
-	if args == nil {
-		return ""
+func extractJSONBlock(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "```") {
+		if idx := strings.Index(s, "\n"); idx >= 0 {
+			s = s[idx+1:]
+		}
+		s = strings.TrimSuffix(strings.TrimSpace(s), "```")
+		s = strings.TrimSpace(s)
 	}
+	start := strings.Index(s, "{")
+	end := strings.LastIndex(s, "}")
+	if start >= 0 && end > start {
+		return s[start : end+1]
+	}
+	return s
+}
+
+func getArgString(args map[string]any, key string) string {
 	v, ok := args[key]
 	if !ok || v == nil {
 		return ""
 	}
-	switch t := v.(type) {
-	case string:
-		return t
-	default:
-		return fmt.Sprint(t)
+	if s, ok := v.(string); ok {
+		return s
 	}
+	return fmt.Sprintf("%v", v)
 }
 
 func getArgInt(args map[string]any, key string) (int, bool) {
-	if args == nil {
-		return 0, false
-	}
 	v, ok := args[key]
 	if !ok || v == nil {
 		return 0, false
 	}
-	switch t := v.(type) {
+	switch n := v.(type) {
 	case float64:
-		return int(math.Round(t)), true
+		return int(n), true
 	case int:
-		return t, true
-	case int64:
-		return int(t), true
-	case string:
-		n, err := strconv.Atoi(strings.TrimSpace(t))
-		if err != nil {
-			return 0, false
-		}
 		return n, true
-	default:
-		return 0, false
+	case int64:
+		return int(n), true
+	case string:
+		parsed, err := strconv.Atoi(strings.TrimSpace(n))
+		if err == nil {
+			return parsed, true
+		}
 	}
+	return 0, false
 }
 
 func getArgStringSlice(args map[string]any, key string) []string {
-	if args == nil {
+	v, ok := args[key]
+	if !ok || v == nil {
 		return nil
 	}
-	raw, ok := args[key]
-	if !ok || raw == nil {
-		return nil
-	}
-	slice, ok := raw.([]any)
+	arr, ok := v.([]any)
 	if !ok {
 		return nil
 	}
-	out := make([]string, 0, len(slice))
-	for _, elem := range slice {
-		if s, ok := elem.(string); ok && strings.TrimSpace(s) != "" {
+	out := make([]string, 0, len(arr))
+	for _, item := range arr {
+		if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
 			out = append(out, strings.TrimSpace(s))
 		}
 	}
 	return out
 }
 
-func extractJSONText(raw string) string {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "```json")
-	s = strings.TrimPrefix(s, "```")
-	s = strings.TrimSuffix(s, "```")
+func nonEmptyOrNone(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "なし"
+	}
 	return strings.TrimSpace(s)
 }
 
-func clampPositive(v, fallback float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
-		return fallback
+func formatOptionalFloat(f *float64) string {
+	if f == nil {
+		return "不明"
 	}
-	if v > 100000 {
-		return 100000
-	}
-	return v
+	return strconv.FormatFloat(*f, 'f', -1, 64)
 }
 
-func roundOneDecimal(v float64) float64 {
-	return math.Round(v*10) / 10
-}
-
-func truncateRunes(s string, max int) string {
-	runes := []rune(strings.TrimSpace(s))
-	if len(runes) <= max {
-		return string(runes)
+func truncateRunes(s string, maxLen int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxLen {
+		return string(r)
 	}
-	return string(runes[:max]) + "…"
-}
-
-func buildFallbackAssistantMessage(actions []model.UIAction) string {
-	for _, a := range actions {
-		if strings.TrimSpace(a.Announcement) != "" {
-			return a.Announcement + "。"
-		}
-	}
-	return "ご要望を受け付けました。"
+	return string(r[:maxLen])
 }

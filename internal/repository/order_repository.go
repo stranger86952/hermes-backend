@@ -48,6 +48,7 @@ type CreateOrderParams struct {
 	PointsToUse         *int
 	NegotiationThreadID *string
 	ShippingAddress     *model.ShippingAddress
+	PurchasedBy         string // "user" | "agent"
 	Now                 time.Time
 }
 
@@ -263,6 +264,11 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 		return fmt.Errorf("mark item sold: %w", err)
 	}
 
+	purchasedBy := strings.TrimSpace(p.PurchasedBy)
+	if purchasedBy != "agent" {
+		purchasedBy = "user"
+	}
+
 	// 7. 取引レコード作成
 	if _, err := tx.ExecContext(
 		ctx,
@@ -271,11 +277,11 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 			payment_method, item_price, discount_amount, points_used, total_paid_amount,
 			platform_fee_rate, platform_fee_amount, seller_payout_amount,
 			shipping_status, shipping_address_snapshot, purchased_by
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_shipment', ?, 'user')`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_shipment', ?, ?)`,
 		p.OrderID, p.ItemID, p.BuyerID, sellerID, appliedThreadID,
 		p.PaymentMethod, itemPrice, discountAmount, pointsToUse, totalPaidAmount,
 		platformFeeRateDecimal, platformFeeAmount, sellerPayoutAmount,
-		string(addrSnapshotBytes),
+		string(addrSnapshotBytes), purchasedBy,
 	); err != nil {
 		return fmt.Errorf("insert orders: %w", err)
 	}

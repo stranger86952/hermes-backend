@@ -2,7 +2,9 @@
 package handler
 
 import (
+	"crypto/subtle"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
@@ -56,6 +58,10 @@ func (h *ItemHandler) List(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	maxWidthMM := parseQueryFloatPtr(q.Get("maxWidthMm"), "maxWidthMm", fieldErrors)
+	maxDepthMM := parseQueryFloatPtr(q.Get("maxDepthMm"), "maxDepthMm", fieldErrors)
+	maxHeightMM := parseQueryFloatPtr(q.Get("maxHeightMm"), "maxHeightMm", fieldErrors)
+
 	limit := 0
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
@@ -78,6 +84,9 @@ func (h *ItemHandler) List(w http.ResponseWriter, r *http.Request) {
 		CategoryID:    categoryID,
 		MinPrice:      minPrice,
 		MaxPrice:      maxPrice,
+		MaxWidthMM:    maxWidthMM,
+		MaxDepthMM:    maxDepthMM,
+		MaxHeightMM:   maxHeightMM,
 		SaleStatus:    q.Get("saleStatus"),
 		SellerID:      q.Get("sellerId"),
 		Sort:          q.Get("sort"),
@@ -160,4 +169,43 @@ func (h *ItemHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// Reindex は POST /api/v1/internal/search/reindex を処理する。
+// SCHEDULER_SECRET 設定時は X-Scheduler-Secret 一致を要求し、未設定のローカル環境では認証済みユーザーによる実行を許可する。
+func (h *ItemHandler) Reindex(w http.ResponseWriter, r *http.Request) {
+	expectedSecret := strings.TrimSpace(os.Getenv("SCHEDULER_SECRET"))
+	if expectedSecret != "" {
+		provided := strings.TrimSpace(r.Header.Get("X-Scheduler-Secret"))
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(expectedSecret)) != 1 {
+			middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "X-Scheduler-Secret が不正です。", nil)
+			return
+		}
+	} else {
+		if _, ok := middleware.UserIDFromContext(r.Context()); !ok {
+			middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "認証が必要です。", nil)
+			return
+		}
+	}
+
+	force := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("force")), "true")
+	res, err := h.itemService.ReindexSearchDocuments(r.Context(), force)
+	if err != nil {
+		middleware.WriteAppError(w, err)
+		return
+	}
+	middleware.WriteJSON(w, http.StatusOK, res)
+}
+
+func parseQueryFloatPtr(raw, field string, fieldErrors map[string]any) *float64 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	parsed, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil {
+		fieldErrors[field] = field + "は数値で指定してください。"
+		return nil
+	}
+	return &parsed
 }
