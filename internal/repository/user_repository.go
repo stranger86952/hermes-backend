@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
 
 	"github.com/stranger86952/hermes-backend/internal/model"
 )
@@ -19,21 +20,25 @@ import (
 const mysqlErrDuplicateEntry uint16 = 1062
 
 var (
-	ErrUserNotFound       = errors.New("user not found")
-	ErrEmailAlreadyExists = errors.New("email already exists")
-	ErrInviteCodeConflict = errors.New("invite code conflict")
+	ErrUserNotFound          = errors.New("user not found")
+	ErrEmailAlreadyExists    = errors.New("email already exists")
+	ErrInviteCodeConflict    = errors.New("invite code conflict")
+	ErrInvalidInviteCode     = errors.New("invalid invite code")
+	ErrSelfInviteNotAllowed  = errors.New("self invite not allowed")
+	ErrInviteAlreadyApplied  = errors.New("invite already applied")
 )
 
 type CreateUserParams struct {
-	UserID         string
-	DisplayName    string
-	InviteCode     string
-	Email          string
-	PasswordHash   string
-	Role           string
-	InitialBalance int
-	InitialPoints  int
-	Now            time.Time
+	UserID            string
+	DisplayName       string
+	InviteCode        string
+	AppliedInviteCode string
+	Email             string
+	PasswordHash      string
+	Role              string
+	InitialBalance    int
+	InitialPoints     int
+	Now               time.Time
 }
 
 type UpdateProfileParams struct {
@@ -62,6 +67,24 @@ func (r *UserRepository) CreateUserWithDefaults(ctx context.Context, p CreateUse
 	defer func() {
 		_ = tx.Rollback()
 	}()
+
+	appliedCode := strings.ToUpper(strings.TrimSpace(p.AppliedInviteCode))
+	var inviterID string
+	if appliedCode != "" {
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT id FROM users WHERE invite_code = ? FOR UPDATE`,
+			appliedCode,
+		).Scan(&inviterID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrInvalidInviteCode
+			}
+			return fmt.Errorf("lookup inviter by invite_code: %w", err)
+		}
+		if inviterID == p.UserID {
+			return ErrSelfInviteNotAllowed
+		}
+	}
 
 	if _, err := tx.ExecContext(
 		ctx,
@@ -93,10 +116,15 @@ func (r *UserRepository) CreateUserWithDefaults(ctx context.Context, p CreateUse
 		return fmt.Errorf("insert user_private_profiles: %w", err)
 	}
 
+	inviteePoints := p.InitialPoints
+	if inviterID != "" {
+		inviteePoints += InviteRewardPoints
+	}
+
 	if _, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO user_wallets (user_id, balance, points) VALUES (?, ?, ?)`,
-		p.UserID, p.InitialBalance, p.InitialPoints,
+		p.UserID, p.InitialBalance, inviteePoints,
 	); err != nil {
 		return fmt.Errorf("insert user_wallets: %w", err)
 	}
@@ -107,6 +135,82 @@ func (r *UserRepository) CreateUserWithDefaults(ctx context.Context, p CreateUse
 		p.UserID,
 	); err != nil {
 		return fmt.Errorf("insert user_ai_settings: %w", err)
+	}
+
+	// 招待コード適用時のトランザクション処理（招待成立保存＋双方ポイント付与＋履歴記録＋通知作成）
+	if inviterID != "" {
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO invitations (id, inviter_id, invitee_id, event_id, reward_granted)
+			 VALUES (?, ?, ?, NULL, 1)`,
+			uuid.NewString(), inviterID, p.UserID,
+		); err != nil {
+			if isMySQLDuplicateErr(err) {
+				return ErrInviteAlreadyApplied
+			}
+			return fmt.Errorf("insert invitations: %w", err)
+		}
+
+		var inviterPoints int
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT points FROM user_wallets WHERE user_id = ? FOR UPDATE`,
+			inviterID,
+		).Scan(&inviterPoints); err != nil {
+			return fmt.Errorf("lock inviter wallet: %w", err)
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE user_wallets SET points = points + ? WHERE user_id = ?`,
+			InviteRewardPoints, inviterID,
+		); err != nil {
+			return fmt.Errorf("credit inviter points: %w", err)
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO wallet_transactions (id, user_id, currency_type, amount_delta, reason)
+			 VALUES (?, ?, 'points', ?, 'invite_reward')`,
+			uuid.NewString(), inviterID, InviteRewardPoints,
+		); err != nil {
+			return fmt.Errorf("insert inviter wallet_transaction: %w", err)
+		}
+
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO wallet_transactions (id, user_id, currency_type, amount_delta, reason)
+			 VALUES (?, ?, 'points', ?, 'invite_bonus')`,
+			uuid.NewString(), p.UserID, InviteRewardPoints,
+		); err != nil {
+			return fmt.Errorf("insert invitee wallet_transaction: %w", err)
+		}
+
+		// 招待した側への通知
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO notifications (id, user_id, notification_type, title, body, link_url, is_read)
+			 VALUES (?, ?, 'invite_reward', ?, ?, '/mypage', 0)`,
+			uuid.NewString(),
+			inviterID,
+			"友達招待特典ポイントを獲得しました",
+			fmt.Sprintf("「%s」さんがあなたの招待コードで登録し、%dptを獲得しました。", p.DisplayName, InviteRewardPoints),
+		); err != nil {
+			return fmt.Errorf("insert inviter notification: %w", err)
+		}
+
+		// 招待された側へのポイント付与通知
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO notifications (id, user_id, notification_type, title, body, link_url, is_read)
+			 VALUES (?, ?, 'points_earned', ?, ?, '/mypage', 0)`,
+			uuid.NewString(),
+			p.UserID,
+			"招待コード登録特典ポイントを獲得しました",
+			fmt.Sprintf("招待コードの適用により、特典ポイント %dpt が付与されました。", InviteRewardPoints),
+		); err != nil {
+			return fmt.Errorf("insert invitee notification: %w", err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

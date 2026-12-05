@@ -1,7 +1,10 @@
 // File: internal/model/user.go
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // AuthRecord はログイン検証専用の内部モデル（外部レスポンスには使用しない）。
 type AuthRecord struct {
@@ -57,6 +60,30 @@ type SignupRequest struct {
 	Email       string `json:"email"`
 	Password    string `json:"password"`
 	InviteCode  string `json:"inviteCode"`
+}
+
+// UnmarshalJSON は inviteCode（camelCase）と invite_code（snake_case）の両方を受け取れるよう後方互換を担保する。
+func (r *SignupRequest) UnmarshalJSON(data []byte) error {
+	type alias struct {
+		DisplayName     string `json:"displayName"`
+		Email           string `json:"email"`
+		Password        string `json:"password"`
+		InviteCode      string `json:"inviteCode"`
+		InviteCodeSnake string `json:"invite_code"`
+	}
+	var aux alias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return fmt.Errorf("unmarshal SignupRequest: %w", err)
+	}
+	r.DisplayName = aux.DisplayName
+	r.Email = aux.Email
+	r.Password = aux.Password
+	if aux.InviteCode != "" {
+		r.InviteCode = aux.InviteCode
+	} else {
+		r.InviteCode = aux.InviteCodeSnake
+	}
+	return nil
 }
 
 type LoginRequest struct {

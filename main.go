@@ -82,6 +82,7 @@ func main() {
 	negotiationRepo := repository.NewNegotiationRepository(db)
 	aiRepo := repository.NewAIRepository(db)
 	agentRepo := repository.NewAgentRepository(db)
+	phase6Repo := repository.NewPhase6Repository(db)
 
 	// Services
 	notificationService := service.NewNotificationService(notificationRepo)
@@ -104,6 +105,7 @@ func main() {
 		geminiClient,
 	)
 	aiService := service.NewAIService(aiRepo, geminiClient, itemService, engagementService, agentService)
+	phase6Service := service.NewPhase6Service(phase6Repo)
 
 	// Handlers
 	categoryHandler := handler.NewCategoryHandler(categoryService)
@@ -116,6 +118,7 @@ func main() {
 	negotiationHandler := handler.NewNegotiationHandler(negotiationService)
 	aiHandler := handler.NewAIHandler(aiService)
 	agentHandler := handler.NewAgentHandler(agentService)
+	phase6Handler := handler.NewPhase6Handler(phase6Service)
 
 	// Router
 	r := chi.NewRouter()
@@ -144,8 +147,9 @@ func main() {
 	}
 	r.Get("/health", healthHandler)
 	r.Get("/api/v1/health", healthHandler)
+	r.Get("/api/health", healthHandler)
 
-	r.Route("/api/v1", func(r chi.Router) {
+	registerAPIRoutes := func(r chi.Router) {
 		// 認証不要エンドポイント
 		r.Get("/categories", categoryHandler.List)
 		r.Post("/auth/signup", authHandler.Signup)
@@ -153,6 +157,10 @@ func main() {
 		r.Get("/users/{userId}", userHandler.GetPublicUser)
 		r.Get("/uploads/files/{filename}", uploadHandler.ServeLocalFile)
 		r.Get("/items/{itemId}/comments", socialHandler.ListComments)
+
+		// Phase 6: イベント（公開）
+		r.Get("/events", phase6Handler.ListEvents)
+		r.Get("/events/{eventId}", phase6Handler.GetEventDetail)
 
 		// 任意認証エンドポイント
 		r.With(authMW.OptionalAuth).Get("/items", itemHandler.List)
@@ -171,6 +179,13 @@ func main() {
 			r.Get("/me", userHandler.GetMe)
 			r.Patch("/me/profile", userHandler.UpdateMyProfile)
 			r.Post("/uploads/images", uploadHandler.UploadImage)
+
+			// Phase 6: ポイント・ウォレット履歴・招待コード・購入プレビュー
+			r.Get("/me/points", phase6Handler.GetMyPoints)
+			r.Get("/me/wallet-transactions", phase6Handler.ListMyWalletTransactions)
+			r.Get("/me/referrals", phase6Handler.GetMyReferrals)
+			r.Get("/me/invites", phase6Handler.GetMyReferrals)
+			r.Post("/orders/preview", orderHandler.Preview)
 
 			// Phase 2: 商品・取引・評価
 			r.Post("/items", itemHandler.Create)
@@ -217,7 +232,10 @@ func main() {
 			r.Get("/agents/tasks/{taskId}/logs", agentHandler.ListLogs)
 			r.Post("/agents/tasks/{taskId}/run", agentHandler.RunTask)
 		})
-	})
+	}
+
+	r.Route("/api/v1", registerAPIRoutes)
+	r.Route("/api", registerAPIRoutes)
 
 	port := strings.TrimSpace(os.Getenv("PORT"))
 	if port == "" {

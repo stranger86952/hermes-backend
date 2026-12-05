@@ -47,8 +47,19 @@ type CreateOrderParams struct {
 	PaymentMethod       string
 	PointsToUse         *int
 	NegotiationThreadID *string
+	EventID             *string
 	ShippingAddress     *model.ShippingAddress
 	PurchasedBy         string // "user" | "agent"
+	Now                 time.Time
+}
+
+type PreviewOrderParams struct {
+	BuyerID             string
+	ItemID              string
+	PaymentMethod       string
+	PointsToUse         *int
+	NegotiationThreadID *string
+	EventID             *string
 	Now                 time.Time
 }
 
@@ -72,18 +83,22 @@ func NewOrderRepository(db *sql.DB) *OrderRepository {
 	return &OrderRepository{db: db}
 }
 
-func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) error {
-	tx, err := r.db.BeginTx(ctx, nil)
+// PreviewOrder は購入実行時と同一ロジックで価格・割引・利用ポイント・獲得予定ポイントを算出して返す。
+func (r *OrderRepository) PreviewOrder(ctx context.Context, p PreviewOrderParams) (*model.OrderPreviewResponse, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
+		return nil, fmt.Errorf("begin readonly tx: %w", err)
 	}
 	defer func() {
 		_ = tx.Rollback()
 	}()
 
-	// 1. 商品行を FOR UPDATE でロックして販売状態・公開状態を検証
+	nowUTC := p.Now.UTC()
+
 	var (
 		sellerID     string
+		categoryID   uint32
+		title        string
 		basePrice    int
 		salePrice    sql.NullInt64
 		saleStartsAt sql.NullTime
@@ -93,12 +108,205 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 	)
 	err = tx.QueryRowContext(
 		ctx,
-		`SELECT seller_id, base_price, sale_price, sale_starts_at, sale_ends_at, visibility, sale_status
+		`SELECT seller_id, category_id, title, base_price, sale_price, sale_starts_at, sale_ends_at, visibility, sale_status
+		 FROM items
+		 WHERE id = ?`,
+		p.ItemID,
+	).Scan(&sellerID, &categoryID, &title, &basePrice, &salePrice, &saleStartsAt, &saleEndsAt, &visibility, &saleStatus)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrItemNotFound
+		}
+		return nil, fmt.Errorf("query item for preview: %w", err)
+	}
+
+	if visibility == "deleted" {
+		return nil, ErrItemNotFound
+	}
+
+	warnings := make([]string, 0)
+	canPurchase := true
+
+	if sellerID == p.BuyerID {
+		canPurchase = false
+		warnings = append(warnings, "自分が出品した商品は購入できません。")
+	}
+	if visibility != "public" || saleStatus != "on_sale" {
+		canPurchase = false
+		warnings = append(warnings, "この商品は現在購入できません。")
+	}
+
+	var (
+		itemPrice         int
+		isNegotiatedPrice bool
+	)
+	if p.NegotiationThreadID != nil && strings.TrimSpace(*p.NegotiationThreadID) != "" {
+		threadID := strings.TrimSpace(*p.NegotiationThreadID)
+		var (
+			ntItemID      string
+			ntBuyerID     string
+			ntSellerID    string
+			ntAgreedPrice sql.NullInt64
+			ntStatus      string
+		)
+		err = tx.QueryRowContext(
+			ctx,
+			`SELECT item_id, buyer_id, seller_id, agreed_price, status
+			 FROM negotiation_threads
+			 WHERE id = ?`,
+			threadID,
+		).Scan(&ntItemID, &ntBuyerID, &ntSellerID, &ntAgreedPrice, &ntStatus)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrNegotiationNotFound
+			}
+			return nil, fmt.Errorf("query negotiation thread for preview: %w", err)
+		}
+		if ntBuyerID != p.BuyerID {
+			return nil, ErrNegotiationForbidden
+		}
+		if ntItemID != p.ItemID || ntSellerID != sellerID {
+			return nil, ErrInvalidNegotiationThread
+		}
+		if ntStatus != "agreed" || !ntAgreedPrice.Valid || ntAgreedPrice.Int64 <= 0 {
+			return nil, ErrNegotiationNotAgreed
+		}
+		itemPrice = int(ntAgreedPrice.Int64)
+		isNegotiatedPrice = true
+	} else {
+		itemPrice, _ = model.ComputeEffectivePrice(
+			basePrice,
+			nullInt64ToIntPtr(salePrice),
+			nullTimeToPtr(saleStartsAt),
+			nullTimeToPtr(saleEndsAt),
+			nowUTC,
+		)
+	}
+
+	appliedEvent, discountAmount, err := ResolveApplicableDiscountEventTx(ctx, tx, p.EventID, itemPrice, categoryID, nowUTC)
+	if err != nil {
+		return nil, err
+	}
+
+	afterDiscountPrice := itemPrice - discountAmount
+	if afterDiscountPrice < 0 {
+		afterDiscountPrice = 0
+	}
+
+	var (
+		buyerBalance int
+		buyerPoints  int
+	)
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT balance, points FROM user_wallets WHERE user_id = ?`,
+		p.BuyerID,
+	).Scan(&buyerBalance, &buyerPoints); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrUserNotFound
+		}
+		return nil, fmt.Errorf("query buyer wallet for preview: %w", err)
+	}
+
+	maxUsablePoints := buyerPoints
+	if afterDiscountPrice < maxUsablePoints {
+		maxUsablePoints = afterDiscountPrice
+	}
+
+	paymentMethod := strings.TrimSpace(p.PaymentMethod)
+	if paymentMethod == "" {
+		paymentMethod = "wallet_balance"
+	}
+
+	pointsToUse := 0
+	if p.PointsToUse != nil {
+		pointsToUse = *p.PointsToUse
+	} else if paymentMethod == "points" {
+		pointsToUse = afterDiscountPrice
+	}
+
+	if pointsToUse < 0 || pointsToUse > afterDiscountPrice {
+		return nil, ErrPointsExceedItemPrice
+	}
+	if paymentMethod == "points" && pointsToUse != afterDiscountPrice {
+		return nil, ErrPointsPaymentMismatch
+	}
+	if buyerPoints < pointsToUse {
+		canPurchase = false
+		warnings = append(warnings, "保有ポイントが不足しています。")
+	}
+
+	totalPaidAmount := afterDiscountPrice - pointsToUse
+	if paymentMethod == "wallet_balance" && buyerBalance < totalPaidAmount {
+		canPurchase = false
+		warnings = append(warnings, "ウォレット残高が不足しています。")
+	}
+
+	platformFeeAmount := afterDiscountPrice * platformFeePercent / 100
+	sellerPayoutAmount := afterDiscountPrice - platformFeeAmount
+
+	multEvent, pointMultiplier, err := FindActivePointMultiplierEventTx(ctx, tx, nowUTC)
+	if err != nil {
+		return nil, err
+	}
+	baseRewardPoints, expectedEarnedPoints := computeEarnedRewardPoints(afterDiscountPrice, pointMultiplier)
+
+	return &model.OrderPreviewResponse{
+		ItemID:                 p.ItemID,
+		ItemTitle:              title,
+		OriginalPrice:          basePrice,
+		BasePrice:              itemPrice,
+		IsNegotiatedPrice:      isNegotiatedPrice,
+		AppliedEvent:           appliedEvent,
+		AppliedMultiplierEvent: multEvent,
+		DiscountAmount:         discountAmount,
+		AfterDiscountPrice:     afterDiscountPrice,
+		AvailablePoints:        buyerPoints,
+		AvailableBalance:       buyerBalance,
+		MaxUsablePoints:        maxUsablePoints,
+		PointsUsed:             pointsToUse,
+		TotalPaidAmount:        totalPaidAmount,
+		PlatformFeeRate:        platformFeeRateDecimal,
+		PlatformFeeAmount:      platformFeeAmount,
+		SellerPayoutAmount:     sellerPayoutAmount,
+		BaseRewardPoints:       baseRewardPoints,
+		PointMultiplier:        pointMultiplier,
+		ExpectedEarnedPoints:   expectedEarnedPoints,
+		CanPurchase:            canPurchase,
+		ValidationWarnings:     warnings,
+	}, nil
+}
+
+func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	nowUTC := p.Now.UTC()
+
+	// 1. 商品行を FOR UPDATE でロックして販売状態・公開状態を検証
+	var (
+		sellerID     string
+		categoryID   uint32
+		basePrice    int
+		salePrice    sql.NullInt64
+		saleStartsAt sql.NullTime
+		saleEndsAt   sql.NullTime
+		visibility   string
+		saleStatus   string
+	)
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT seller_id, category_id, base_price, sale_price, sale_starts_at, sale_ends_at, visibility, sale_status
 		 FROM items
 		 WHERE id = ?
 		 FOR UPDATE`,
 		p.ItemID,
-	).Scan(&sellerID, &basePrice, &salePrice, &saleStartsAt, &saleEndsAt, &visibility, &saleStatus)
+	).Scan(&sellerID, &categoryID, &basePrice, &salePrice, &saleStartsAt, &saleEndsAt, &visibility, &saleStatus)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrItemNotFound
@@ -113,7 +321,7 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 		return ErrItemNotAvailable
 	}
 
-	// 2. 有効商品価格を決定（negotiationThreadId 指定時は合意価格を検証・適用）
+	// 2. 基準商品価格を決定（negotiationThreadId 指定時は合意価格を検証・適用）
 	var (
 		itemPrice       int
 		appliedThreadID *string
@@ -159,31 +367,46 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 			nullInt64ToIntPtr(salePrice),
 			nullTimeToPtr(saleStartsAt),
 			nullTimeToPtr(saleEndsAt),
-			p.Now.UTC(),
+			nowUTC,
 		)
 	}
 
-	// 3. ポイント利用額と支払額を検証・算出
+	// 3. 開催中イベント割引の検証・算出
+	appliedEvent, discountAmount, err := ResolveApplicableDiscountEventTx(ctx, tx, p.EventID, itemPrice, categoryID, nowUTC)
+	if err != nil {
+		return err
+	}
+	var appliedEventID *string
+	if appliedEvent != nil {
+		eid := appliedEvent.ID
+		appliedEventID = &eid
+	}
+
+	afterDiscountPrice := itemPrice - discountAmount
+	if afterDiscountPrice < 0 {
+		afterDiscountPrice = 0
+	}
+
+	// 4. ポイント利用額と支払額を検証・算出
 	pointsToUse := 0
 	if p.PointsToUse != nil {
 		pointsToUse = *p.PointsToUse
 	} else if p.PaymentMethod == "points" {
-		pointsToUse = itemPrice
+		pointsToUse = afterDiscountPrice
 	}
 
-	if pointsToUse < 0 || pointsToUse > itemPrice {
+	if pointsToUse < 0 || pointsToUse > afterDiscountPrice {
 		return ErrPointsExceedItemPrice
 	}
-	if p.PaymentMethod == "points" && pointsToUse != itemPrice {
+	if p.PaymentMethod == "points" && pointsToUse != afterDiscountPrice {
 		return ErrPointsPaymentMismatch
 	}
 
-	discountAmount := 0
-	totalPaidAmount := itemPrice - pointsToUse
+	totalPaidAmount := afterDiscountPrice - pointsToUse
 
-	// 4. 手数料・運営利益・出品者売上を確定値として算出
-	platformFeeAmount := itemPrice * platformFeePercent / 100
-	sellerPayoutAmount := itemPrice - platformFeeAmount
+	// 5. 手数料・運営利益・出品者売上を確定値として算出
+	platformFeeAmount := afterDiscountPrice * platformFeePercent / 100
+	sellerPayoutAmount := afterDiscountPrice - platformFeeAmount
 
 	// 配送先スナップショットを決定（未指定時は user_private_profiles を参照）
 	addr := model.ShippingAddress{}
@@ -220,7 +443,7 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 		return fmt.Errorf("marshal shipping address snapshot: %w", err)
 	}
 
-	// 5. 購入者ウォレットを FOR UPDATE でロックして残高・ポイントを検証・減算
+	// 6. 購入者ウォレットを FOR UPDATE でロックして残高・ポイントを検証・減算
 	var (
 		buyerBalance int
 		buyerPoints  int
@@ -259,7 +482,7 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 		}
 	}
 
-	// 6. 商品ステータスを sold に更新
+	// 7. 商品ステータスを sold に更新
 	if _, err := tx.ExecContext(ctx, `UPDATE items SET sale_status = 'sold' WHERE id = ?`, p.ItemID); err != nil {
 		return fmt.Errorf("mark item sold: %w", err)
 	}
@@ -269,16 +492,16 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 		purchasedBy = "user"
 	}
 
-	// 7. 取引レコード作成
+	// 8. 取引レコード作成（スナップショット保存）
 	if _, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO orders (
-			id, item_id, buyer_id, seller_id, negotiation_thread_id,
+			id, item_id, buyer_id, seller_id, negotiation_thread_id, applied_event_id,
 			payment_method, item_price, discount_amount, points_used, total_paid_amount,
 			platform_fee_rate, platform_fee_amount, seller_payout_amount,
 			shipping_status, shipping_address_snapshot, purchased_by
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_shipment', ?, ?)`,
-		p.OrderID, p.ItemID, p.BuyerID, sellerID, appliedThreadID,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_shipment', ?, ?)`,
+		p.OrderID, p.ItemID, p.BuyerID, sellerID, appliedThreadID, appliedEventID,
 		p.PaymentMethod, itemPrice, discountAmount, pointsToUse, totalPaidAmount,
 		platformFeeRateDecimal, platformFeeAmount, sellerPayoutAmount,
 		string(addrSnapshotBytes), purchasedBy,
@@ -286,13 +509,13 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 		return fmt.Errorf("insert orders: %w", err)
 	}
 
-	// 8. ウォレット履歴記録
+	// 9. ウォレット履歴記録
 	if balanceSpent > 0 {
 		if _, err := tx.ExecContext(
 			ctx,
-			`INSERT INTO wallet_transactions (id, user_id, currency_type, amount_delta, reason, order_id)
-			 VALUES (?, ?, 'balance', ?, 'purchase', ?)`,
-			uuid.NewString(), p.BuyerID, -balanceSpent, p.OrderID,
+			`INSERT INTO wallet_transactions (id, user_id, currency_type, amount_delta, reason, order_id, event_id)
+			 VALUES (?, ?, 'balance', ?, 'purchase', ?, ?)`,
+			uuid.NewString(), p.BuyerID, -balanceSpent, p.OrderID, appliedEventID,
 		); err != nil {
 			return fmt.Errorf("insert balance wallet_transaction: %w", err)
 		}
@@ -300,9 +523,9 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 	if pointsToUse > 0 {
 		if _, err := tx.ExecContext(
 			ctx,
-			`INSERT INTO wallet_transactions (id, user_id, currency_type, amount_delta, reason, order_id)
-			 VALUES (?, ?, 'points', ?, 'purchase', ?)`,
-			uuid.NewString(), p.BuyerID, -pointsToUse, p.OrderID,
+			`INSERT INTO wallet_transactions (id, user_id, currency_type, amount_delta, reason, order_id, event_id)
+			 VALUES (?, ?, 'points', ?, 'purchase', ?, ?)`,
+			uuid.NewString(), p.BuyerID, -pointsToUse, p.OrderID, appliedEventID,
 		); err != nil {
 			return fmt.Errorf("insert points wallet_transaction: %w", err)
 		}
@@ -340,6 +563,7 @@ func (r *OrderRepository) ListByUser(ctx context.Context, f ListOrdersFilter) ([
 		SELECT
 			o.id,
 			o.item_id,
+			o.applied_event_id,
 			i.title,
 			(
 				SELECT ii.image_url
@@ -383,18 +607,20 @@ func (r *OrderRepository) ListByUser(ctx context.Context, f ListOrdersFilter) ([
 	result := make([]ListOrdersRow, 0, f.Limit+1)
 	for rows.Next() {
 		var (
-			s            model.OrderSummary
-			thumbnailURL sql.NullString
-			cpAvatarURL  sql.NullString
-			feeRateRaw   []byte
-			shippedAt    sql.NullTime
-			completedAt  sql.NullTime
-			createdAt    time.Time
-			updatedAt    time.Time
+			s              model.OrderSummary
+			appliedEventID sql.NullString
+			thumbnailURL   sql.NullString
+			cpAvatarURL    sql.NullString
+			feeRateRaw     []byte
+			shippedAt      sql.NullTime
+			completedAt    sql.NullTime
+			createdAt      time.Time
+			updatedAt      time.Time
 		)
 		if err := rows.Scan(
 			&s.ID,
 			&s.ItemID,
+			&appliedEventID,
 			&s.Item.Title,
 			&thumbnailURL,
 			&s.Counterparty.ID,
@@ -424,6 +650,7 @@ func (r *OrderRepository) ListByUser(ctx context.Context, f ListOrdersFilter) ([
 		}
 
 		s.Role = f.Role
+		s.AppliedEventID = nullStringToPtr(appliedEventID)
 		s.Item.ID = s.ItemID
 		s.Item.ThumbnailURL = nullStringToPtr(thumbnailURL)
 		s.Counterparty.AvatarURL = nullStringToPtr(cpAvatarURL)
@@ -452,6 +679,7 @@ func (r *OrderRepository) FindDetailByID(ctx context.Context, orderID, viewerUse
 			o.buyer_id,
 			o.seller_id,
 			o.negotiation_thread_id,
+			o.applied_event_id,
 			i.title,
 			(
 				SELECT ii.image_url
@@ -488,6 +716,7 @@ func (r *OrderRepository) FindDetailByID(ctx context.Context, orderID, viewerUse
 	var (
 		res             model.OrderDetailResponse
 		negThreadID     sql.NullString
+		appliedEventID  sql.NullString
 		thumbnailURL    sql.NullString
 		buyerAvatarURL  sql.NullString
 		sellerAvatarURL sql.NullString
@@ -505,6 +734,7 @@ func (r *OrderRepository) FindDetailByID(ctx context.Context, orderID, viewerUse
 		&res.BuyerID,
 		&res.SellerID,
 		&negThreadID,
+		&appliedEventID,
 		&res.Item.Title,
 		&thumbnailURL,
 		&res.Buyer.DisplayName,
@@ -550,6 +780,7 @@ func (r *OrderRepository) FindDetailByID(ctx context.Context, orderID, viewerUse
 	}
 
 	res.NegotiationThreadID = nullStringToPtr(negThreadID)
+	res.AppliedEventID = nullStringToPtr(appliedEventID)
 	res.Item.ID = res.ItemID
 	res.Item.ThumbnailURL = nullStringToPtr(thumbnailURL)
 	res.Buyer.ID = res.BuyerID
@@ -561,6 +792,28 @@ func (r *OrderRepository) FindDetailByID(ctx context.Context, orderID, viewerUse
 	res.CompletedAt = nullTimeToRFC3339Ptr(completedAt)
 	res.CreatedAt = createdAt.UTC().Format(time.RFC3339)
 	res.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+
+	// 付与済みポイントまたは付与予定ポイントを算出
+	var earnedPoints int
+	_ = r.db.QueryRowContext(
+		ctx,
+		`SELECT COALESCE(SUM(amount_delta), 0)
+		 FROM wallet_transactions
+		 WHERE order_id = ? AND currency_type = 'points' AND reason = 'purchase_reward'`,
+		orderID,
+	).Scan(&earnedPoints)
+	res.EarnedPoints = earnedPoints
+
+	afterDiscount := res.ItemPrice - res.DiscountAmount
+	if afterDiscount < 0 {
+		afterDiscount = 0
+	}
+	if res.ShippingStatus == "completed" {
+		res.ExpectedEarnedPoints = earnedPoints
+	} else if res.ShippingStatus != "cancelled" {
+		_, expectedPts := computeEarnedRewardPoints(afterDiscount, 1.0)
+		res.ExpectedEarnedPoints = expectedPts
+	}
 
 	reviews, err := r.listReviewsByOrderID(ctx, orderID)
 	if err != nil {
@@ -627,11 +880,16 @@ func (r *OrderRepository) UpdateStatus(ctx context.Context, orderID, actorUserID
 		_ = tx.Rollback()
 	}()
 
+	nowUTC := now.UTC()
+
 	var (
 		itemID             string
+		itemTitle          string
 		buyerID            string
 		sellerID           string
 		paymentMethod      string
+		itemPrice          int
+		discountAmount     int
 		pointsUsed         int
 		totalPaidAmount    int
 		sellerPayoutAmount int
@@ -639,12 +897,36 @@ func (r *OrderRepository) UpdateStatus(ctx context.Context, orderID, actorUserID
 	)
 	err = tx.QueryRowContext(
 		ctx,
-		`SELECT item_id, buyer_id, seller_id, payment_method, points_used, total_paid_amount, seller_payout_amount, shipping_status
-		 FROM orders
-		 WHERE id = ?
+		`SELECT
+			o.item_id,
+			i.title,
+			o.buyer_id,
+			o.seller_id,
+			o.payment_method,
+			o.item_price,
+			o.discount_amount,
+			o.points_used,
+			o.total_paid_amount,
+			o.seller_payout_amount,
+			o.shipping_status
+		 FROM orders o
+		 INNER JOIN items i ON i.id = o.item_id
+		 WHERE o.id = ?
 		 FOR UPDATE`,
 		orderID,
-	).Scan(&itemID, &buyerID, &sellerID, &paymentMethod, &pointsUsed, &totalPaidAmount, &sellerPayoutAmount, &currentStatus)
+	).Scan(
+		&itemID,
+		&itemTitle,
+		&buyerID,
+		&sellerID,
+		&paymentMethod,
+		&itemPrice,
+		&discountAmount,
+		&pointsUsed,
+		&totalPaidAmount,
+		&sellerPayoutAmount,
+		&currentStatus,
+	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrOrderNotFound
@@ -667,7 +949,7 @@ func (r *OrderRepository) UpdateStatus(ctx context.Context, orderID, actorUserID
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE orders SET shipping_status = 'shipped', shipped_at = ? WHERE id = ?`,
-			now.UTC(), orderID,
+			nowUTC, orderID,
 		); err != nil {
 			return fmt.Errorf("mark order shipped: %w", err)
 		}
@@ -682,11 +964,12 @@ func (r *OrderRepository) UpdateStatus(ctx context.Context, orderID, actorUserID
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE orders SET shipping_status = 'completed', completed_at = ? WHERE id = ?`,
-			now.UTC(), orderID,
+			nowUTC, orderID,
 		); err != nil {
 			return fmt.Errorf("mark order completed: %w", err)
 		}
 
+		// 1. 出品者へ売上入金
 		var sellerBalance int
 		if err := tx.QueryRowContext(
 			ctx,
@@ -711,6 +994,83 @@ func (r *OrderRepository) UpdateStatus(ctx context.Context, orderID, actorUserID
 				uuid.NewString(), sellerID, sellerPayoutAmount, orderID,
 			); err != nil {
 				return fmt.Errorf("insert sale_payout wallet_transaction: %w", err)
+			}
+		}
+
+		// 2. 購入者へのポイント付与（基本1%切り捨て × 開催中ポイント倍率イベント、二重付与厳禁）
+		var alreadyGrantedCount int
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT COUNT(*)
+			 FROM wallet_transactions
+			 WHERE order_id = ? AND currency_type = 'points' AND reason = 'purchase_reward'
+			 FOR UPDATE`,
+			orderID,
+		).Scan(&alreadyGrantedCount); err != nil {
+			return fmt.Errorf("check duplicate purchase_reward: %w", err)
+		}
+
+		if alreadyGrantedCount == 0 {
+			afterDiscountPrice := itemPrice - discountAmount
+			if afterDiscountPrice < 0 {
+				afterDiscountPrice = 0
+			}
+			multEvent, multiplier, multErr := FindActivePointMultiplierEventTx(ctx, tx, nowUTC)
+			if multErr != nil {
+				return multErr
+			}
+			_, earnedPoints := computeEarnedRewardPoints(afterDiscountPrice, multiplier)
+
+			if earnedPoints > 0 {
+				var buyerPoints int
+				if err := tx.QueryRowContext(
+					ctx,
+					`SELECT points FROM user_wallets WHERE user_id = ? FOR UPDATE`,
+					buyerID,
+				).Scan(&buyerPoints); err != nil {
+					return fmt.Errorf("lock buyer wallet for reward points: %w", err)
+				}
+
+				if _, err := tx.ExecContext(
+					ctx,
+					`UPDATE user_wallets SET points = points + ? WHERE user_id = ?`,
+					earnedPoints, buyerID,
+				); err != nil {
+					return fmt.Errorf("credit buyer reward points: %w", err)
+				}
+
+				var rewardEventID *string
+				if multEvent != nil {
+					eid := multEvent.ID
+					rewardEventID = &eid
+				}
+
+				if _, err := tx.ExecContext(
+					ctx,
+					`INSERT INTO wallet_transactions (id, user_id, currency_type, amount_delta, reason, order_id, event_id)
+					 VALUES (?, ?, 'points', ?, 'purchase_reward', ?, ?)`,
+					uuid.NewString(), buyerID, earnedPoints, orderID, rewardEventID,
+				); err != nil {
+					return fmt.Errorf("insert purchase_reward wallet_transaction: %w", err)
+				}
+
+				// ポイント付与時は通知レコードも同一トランザクション内で確実に作成
+				notifyBody := fmt.Sprintf("「%s」の取引完了により、%dptを獲得しました。", itemTitle, earnedPoints)
+				if multEvent != nil && multiplier > 1.0 {
+					notifyBody = fmt.Sprintf("「%s」の取引完了（%s適用）により、%dptを獲得しました。", itemTitle, multEvent.Title, earnedPoints)
+				}
+				if _, err := tx.ExecContext(
+					ctx,
+					`INSERT INTO notifications (id, user_id, notification_type, title, body, link_url, is_read)
+					 VALUES (?, ?, 'points_earned', ?, ?, ?, 0)`,
+					uuid.NewString(),
+					buyerID,
+					"購入ポイントを獲得しました",
+					notifyBody,
+					"/orders/"+orderID,
+				); err != nil {
+					return fmt.Errorf("insert points_earned notification: %w", err)
+				}
 			}
 		}
 

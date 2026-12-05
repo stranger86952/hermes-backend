@@ -41,7 +41,7 @@ func (s *AuthService) Signup(ctx context.Context, req model.SignupRequest) (*mod
 	displayName := strings.TrimSpace(req.DisplayName)
 	email := normalizeEmail(req.Email)
 	password := req.Password
-	inviteCode := strings.TrimSpace(req.InviteCode)
+	appliedInviteCode := strings.ToUpper(strings.TrimSpace(req.InviteCode))
 
 	fieldErrors := map[string]any{}
 	if n := utf8.RuneCountInString(displayName); n == 0 || n > 100 {
@@ -53,7 +53,7 @@ func (s *AuthService) Signup(ctx context.Context, req model.SignupRequest) (*mod
 	if utf8.RuneCountInString(password) < 8 || len([]byte(password)) > 72 {
 		fieldErrors["password"] = "パスワードは8文字以上（72バイト以内）で入力してください。"
 	}
-	if utf8.RuneCountInString(inviteCode) > 32 {
+	if utf8.RuneCountInString(appliedInviteCode) > 32 {
 		fieldErrors["inviteCode"] = "招待コードは32文字以内で入力してください。"
 	}
 	if len(fieldErrors) > 0 {
@@ -80,17 +80,17 @@ func (s *AuthService) Signup(ctx context.Context, req model.SignupRequest) (*mod
 			return nil, model.WrapInternalError(genErr)
 		}
 
-		// Phase 6 で inviteCode に応じた invitations 登録・報酬付与をここへ統合する。
 		createErr = s.userRepo.CreateUserWithDefaults(ctx, repository.CreateUserParams{
-			UserID:         userID,
-			DisplayName:    displayName,
-			InviteCode:     generatedInviteCode,
-			Email:          email,
-			PasswordHash:   string(hashBytes),
-			Role:           defaultUserRole,
-			InitialBalance: initialWalletBalance,
-			InitialPoints:  initialWalletPoints,
-			Now:            now,
+			UserID:            userID,
+			DisplayName:       displayName,
+			InviteCode:        generatedInviteCode,
+			AppliedInviteCode: appliedInviteCode,
+			Email:             email,
+			PasswordHash:      string(hashBytes),
+			Role:              defaultUserRole,
+			InitialBalance:    initialWalletBalance,
+			InitialPoints:     initialWalletPoints,
+			Now:               now,
 		})
 		if createErr == nil {
 			break
@@ -104,6 +104,30 @@ func (s *AuthService) Signup(ctx context.Context, req model.SignupRequest) (*mod
 				model.ErrCodeEmailAlreadyExists,
 				"このメールアドレスは既に登録されています。",
 				map[string]any{"email": "already exists"},
+			)
+		}
+		if errors.Is(createErr, repository.ErrInvalidInviteCode) {
+			return nil, model.NewAppError(
+				http.StatusBadRequest,
+				model.ErrCodeInvalidInviteCode,
+				"入力された招待コードが見つかりません。",
+				map[string]any{"inviteCode": "invalid invite code"},
+			)
+		}
+		if errors.Is(createErr, repository.ErrSelfInviteNotAllowed) {
+			return nil, model.NewAppError(
+				http.StatusBadRequest,
+				model.ErrCodeSelfInviteNotAllowed,
+				"自分自身の招待コードは使用できません。",
+				map[string]any{"inviteCode": "self invite not allowed"},
+			)
+		}
+		if errors.Is(createErr, repository.ErrInviteAlreadyApplied) {
+			return nil, model.NewAppError(
+				http.StatusConflict,
+				model.ErrCodeInviteAlreadyApplied,
+				"招待コードは既に適用されています。",
+				map[string]any{"inviteCode": "already applied"},
 			)
 		}
 		return nil, model.WrapInternalError(createErr)

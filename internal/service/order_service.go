@@ -42,6 +42,49 @@ func NewOrderService(orderRepo *repository.OrderRepository, notifySvc *Notificat
 	}
 }
 
+// Preview は購入確定前に価格・イベント割引・利用ポイント・獲得予定ポイントを算出して返す。
+func (s *OrderService) Preview(ctx context.Context, buyerID string, req model.OrderPreviewRequest) (*model.OrderPreviewResponse, error) {
+	fieldErrors := map[string]any{}
+
+	itemID := strings.TrimSpace(req.ItemID)
+	if itemID == "" {
+		fieldErrors["itemId"] = "itemIdを指定してください。"
+	}
+
+	paymentMethod := strings.TrimSpace(req.PaymentMethod)
+	switch paymentMethod {
+	case "", "wallet_balance", "mock_card", "points":
+	default:
+		fieldErrors["paymentMethod"] = "paymentMethodは wallet_balance, mock_card, points のいずれかを指定してください。"
+	}
+
+	pointsToUse := req.PointsToUse
+	if pointsToUse == nil {
+		pointsToUse = req.UsePoints
+	}
+	if pointsToUse != nil && *pointsToUse < 0 {
+		fieldErrors["pointsToUse"] = "pointsToUseは0以上の整数で指定してください。"
+	}
+
+	if len(fieldErrors) > 0 {
+		return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "入力内容を確認してください。", fieldErrors)
+	}
+
+	res, err := s.orderRepo.PreviewOrder(ctx, repository.PreviewOrderParams{
+		BuyerID:             buyerID,
+		ItemID:              itemID,
+		PaymentMethod:       paymentMethod,
+		PointsToUse:         pointsToUse,
+		NegotiationThreadID: req.NegotiationThreadID,
+		EventID:             req.EventID,
+		Now:                 time.Now().UTC(),
+	})
+	if err != nil {
+		return nil, mapOrderRepositoryError(err)
+	}
+	return res, nil
+}
+
 func (s *OrderService) Create(ctx context.Context, buyerID string, req model.CreateOrderRequest) (*model.OrderDetailResponse, error) {
 	return s.CreateWithPurchasedBy(ctx, buyerID, "user", req)
 }
@@ -62,7 +105,8 @@ func (s *OrderService) CreateWithPurchasedBy(ctx context.Context, buyerID, purch
 		fieldErrors["paymentMethod"] = "paymentMethodは wallet_balance, mock_card, points のいずれかを指定してください。"
 	}
 
-	if req.PointsToUse != nil && *req.PointsToUse < 0 {
+	pointsToUse := req.ResolvedPointsToUse()
+	if pointsToUse != nil && *pointsToUse < 0 {
 		fieldErrors["pointsToUse"] = "pointsToUseは0以上の整数で指定してください。"
 	}
 
@@ -89,41 +133,15 @@ func (s *OrderService) CreateWithPurchasedBy(ctx context.Context, buyerID, purch
 		BuyerID:             buyerID,
 		ItemID:              itemID,
 		PaymentMethod:       paymentMethod,
-		PointsToUse:         req.PointsToUse,
+		PointsToUse:         pointsToUse,
 		NegotiationThreadID: req.NegotiationThreadID,
+		EventID:             req.EventID,
 		ShippingAddress:     req.ShippingAddress,
 		PurchasedBy:         purchasedBy,
 		Now:                 time.Now().UTC(),
 	})
 	if err != nil {
-		switch {
-		case errors.Is(err, repository.ErrItemNotFound):
-			return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
-		case errors.Is(err, repository.ErrSelfPurchaseNotAllowed):
-			return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeSelfPurchaseNotAllowed, "自分が出品した商品は購入できません。", nil)
-		case errors.Is(err, repository.ErrItemNotAvailable):
-			return nil, model.NewAppError(http.StatusConflict, model.ErrCodeItemNotAvailable, "この商品は現在購入できません。", nil)
-		case errors.Is(err, repository.ErrNegotiationNotFound):
-			return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeNegotiationNotFound, "指定された交渉スレッドが見つかりません。", nil)
-		case errors.Is(err, repository.ErrNegotiationForbidden):
-			return nil, model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "この交渉スレッドを使用する権限がありません。", nil)
-		case errors.Is(err, repository.ErrInvalidNegotiationThread):
-			return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeInvalidNegotiationThread, "交渉スレッドが対象商品と一致しません。", nil)
-		case errors.Is(err, repository.ErrNegotiationNotAgreed):
-			return nil, model.NewAppError(http.StatusConflict, model.ErrCodeNegotiationNotAgreed, "交渉が合意済み（agreed）ではないため合意価格で購入できません。", nil)
-		case errors.Is(err, repository.ErrPointsExceedItemPrice):
-			return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "利用ポイントは0以上かつ商品価格以下で指定してください。", map[string]any{"pointsToUse": "out of range"})
-		case errors.Is(err, repository.ErrPointsPaymentMismatch):
-			return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "ポイント決済（points）では商品価格と同額のポイント利用が必要です。", map[string]any{"pointsToUse": "must equal itemPrice"})
-		case errors.Is(err, repository.ErrShippingAddressMissing):
-			return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "配送先住所が設定されていません。shippingAddressを指定するかプロフィールに住所を登録してください。", map[string]any{"shippingAddress": "required"})
-		case errors.Is(err, repository.ErrInsufficientBalance):
-			return nil, model.NewAppError(http.StatusConflict, model.ErrCodeInsufficientBalance, "残高が不足しています。", nil)
-		case errors.Is(err, repository.ErrInsufficientPoints):
-			return nil, model.NewAppError(http.StatusConflict, model.ErrCodeInsufficientPoints, "ポイントが不足しています。", nil)
-		default:
-			return nil, model.WrapInternalError(err)
-		}
+		return nil, mapOrderRepositoryError(err)
 	}
 
 	detail, err := s.GetDetail(ctx, orderID, buyerID)
@@ -140,6 +158,53 @@ func (s *OrderService) CreateWithPurchasedBy(ctx context.Context, buyerID, purch
 	})
 
 	return detail, nil
+}
+
+func mapOrderRepositoryError(err error) error {
+	switch {
+	case errors.Is(err, repository.ErrItemNotFound):
+		return model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+	case errors.Is(err, repository.ErrSelfPurchaseNotAllowed):
+		return model.NewAppError(http.StatusBadRequest, model.ErrCodeSelfPurchaseNotAllowed, "自分が出品した商品は購入できません。", nil)
+	case errors.Is(err, repository.ErrItemNotAvailable):
+		return model.NewAppError(http.StatusConflict, model.ErrCodeItemNotAvailable, "この商品は現在購入できません。", nil)
+	case errors.Is(err, repository.ErrNegotiationNotFound):
+		return model.NewAppError(http.StatusNotFound, model.ErrCodeNegotiationNotFound, "指定された交渉スレッドが見つかりません。", nil)
+	case errors.Is(err, repository.ErrNegotiationForbidden):
+		return model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "この交渉スレッドを使用する権限がありません。", nil)
+	case errors.Is(err, repository.ErrInvalidNegotiationThread):
+		return model.NewAppError(http.StatusBadRequest, model.ErrCodeInvalidNegotiationThread, "交渉スレッドが対象商品と一致しません。", nil)
+	case errors.Is(err, repository.ErrNegotiationNotAgreed):
+		return model.NewAppError(http.StatusConflict, model.ErrCodeNegotiationNotAgreed, "交渉が合意済み（agreed）ではないため合意価格で購入できません。", nil)
+	case errors.Is(err, repository.ErrEventNotFound):
+		return model.NewAppError(http.StatusNotFound, model.ErrCodeEventNotFound, "指定されたイベントが見つかりません。", map[string]any{"eventId": "not found"})
+	case errors.Is(err, repository.ErrEventNotApplicable):
+		return model.NewAppError(http.StatusBadRequest, model.ErrCodeEventNotApplicable, "指定されたイベントはこの購入には適用できません。", map[string]any{"eventId": "not applicable"})
+	case errors.Is(err, repository.ErrPointsExceedItemPrice):
+		return model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "利用ポイントは0以上かつ割引後の商品価格以下で指定してください。", map[string]any{"pointsToUse": "out of range"})
+	case errors.Is(err, repository.ErrPointsPaymentMismatch):
+		return model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "ポイント決済（points）では割引後の商品価格と同額のポイント利用が必要です。", map[string]any{"pointsToUse": "must equal afterDiscountPrice"})
+	case errors.Is(err, repository.ErrShippingAddressMissing):
+		return model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "配送先住所が設定されていません。shippingAddressを指定するかプロフィールに住所を登録してください。", map[string]any{"shippingAddress": "required"})
+	case errors.Is(err, repository.ErrInsufficientBalance):
+		return model.NewAppError(http.StatusConflict, model.ErrCodeInsufficientBalance, "残高が不足しています。", nil)
+	case errors.Is(err, repository.ErrInsufficientPoints):
+		return model.NewAppError(http.StatusConflict, model.ErrCodeInsufficientPoints, "ポイントが不足しています。", nil)
+	case errors.Is(err, repository.ErrOrderNotFound):
+		return model.NewAppError(http.StatusNotFound, model.ErrCodeOrderNotFound, "取引が見つかりません。", nil)
+	case errors.Is(err, repository.ErrOrderForbidden):
+		return model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "この取引を閲覧する権限がありません。", nil)
+	case errors.Is(err, repository.ErrInvalidOrderStatus):
+		return model.NewAppError(http.StatusConflict, model.ErrCodeInvalidOrderStatus, "現在の取引ステータスからはその状態へ遷移できません。", nil)
+	case errors.Is(err, repository.ErrOrderNotCompleted):
+		return model.NewAppError(http.StatusConflict, model.ErrCodeOrderNotCompleted, "取引完了後にのみ評価を投稿できます。", nil)
+	case errors.Is(err, repository.ErrReviewAlreadyExists):
+		return model.NewAppError(http.StatusConflict, model.ErrCodeReviewAlreadyExists, "この取引の評価はすでに投稿済みです。", nil)
+	case errors.Is(err, repository.ErrUserNotFound):
+		return model.NewAppError(http.StatusNotFound, model.ErrCodeUserNotFound, "ユーザーが見つかりません。", nil)
+	default:
+		return model.WrapInternalError(err)
+	}
 }
 
 func (s *OrderService) List(ctx context.Context, in ListOrdersInput) (*model.OrderListResponse, error) {

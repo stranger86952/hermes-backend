@@ -26,6 +26,7 @@ const (
 	maxItemImages          = 10
 	maxDimensionMM         = 999999.9
 	maxHybridSQLCandidates = 1000
+	reindexBatchChunkSize  = 50
 )
 
 type ListItemsInput struct {
@@ -230,7 +231,7 @@ func (s *ItemService) listHybrid(ctx context.Context, filter repository.ListItem
 
 	var queryVec []float32
 	if s.embedder != nil && s.embedder.Enabled() {
-		vec, _, embErr := s.embedder.Embed(ctx, filter.Query)
+		vec, _, embErr := s.embedder.EmbedQuery(ctx, filter.Query)
 		if embErr != nil {
 			log.Printf("hybrid search query embedding failed (falling back to BM25 only): %v", embErr)
 		} else {
@@ -676,10 +677,10 @@ func (s *ItemService) Delete(ctx context.Context, itemID, actorUserID string) er
 	return nil
 }
 
-// ReindexSearchDocuments は embedding IS NULL（force=true 時は全件）の商品を一括ベクトル化する。
+// ReindexSearchDocuments は未ベクトル化・旧モデル・次元不一致（force=true 時は全件）の商品を gemini-embedding-001 (768次元) で一括ベクトル化する。
 func (s *ItemService) ReindexSearchDocuments(ctx context.Context, force bool) (*model.ReindexResponse, error) {
 	if s.embedder == nil || !s.embedder.Enabled() {
-		return nil, model.NewAppError(http.StatusServiceUnavailable, model.ErrCodeAIUnavailable, "Embedding プロバイダが設定されていません（CUSTOM_EMBEDDING_URL または GEMINI_API_KEY を設定してください）。", nil)
+		return nil, model.NewAppError(http.StatusServiceUnavailable, model.ErrCodeAIUnavailable, "Embedding プロバイダが設定されていません（GEMINI_API_KEY を設定してください）。", nil)
 	}
 
 	docs, err := s.itemRepo.ListSearchDocumentsForReindex(ctx, force)
@@ -688,25 +689,68 @@ func (s *ItemService) ReindexSearchDocuments(ctx context.Context, force bool) (*
 	}
 
 	resp := &model.ReindexResponse{
-		Processed: len(docs),
+		Processed:      len(docs),
+		EmbeddingModel: s.embedder.ModelName(),
 	}
-	for _, doc := range docs {
-		vec, modelName, embErr := s.embedder.Embed(ctx, doc.SearchText)
-		if embErr != nil {
-			log.Printf("reindex embedding failed (item=%s): %v", doc.ItemID, embErr)
-			resp.Failed++
+	if len(docs) == 0 {
+		return resp, nil
+	}
+
+	for start := 0; start < len(docs); start += reindexBatchChunkSize {
+		end := start + reindexBatchChunkSize
+		if end > len(docs) {
+			end = len(docs)
+		}
+		chunk := docs[start:end]
+
+		inputs := make([]ai.BatchEmbedDocumentInput, len(chunk))
+		for i, doc := range chunk {
+			inputs[i] = ai.BatchEmbedDocumentInput{
+				Title: doc.Title,
+				Text:  doc.SearchText,
+			}
+		}
+
+		vecs, modelName, batchErr := s.embedder.BatchEmbedDocuments(ctx, inputs)
+		if batchErr != nil {
+			log.Printf("reindex batch embedding failed (offset=%d..%d), falling back to single embed: %v", start, end, batchErr)
+			for _, doc := range chunk {
+				vec, singleModel, singleErr := s.embedder.EmbedDocument(ctx, doc.Title, doc.SearchText)
+				if singleErr != nil {
+					log.Printf("reindex embedding failed (item=%s): %v", doc.ItemID, singleErr)
+					resp.Failed++
+					continue
+				}
+				if saveErr := s.itemRepo.UpsertItemEmbedding(ctx, doc.ItemID, doc.SearchText, vec, singleModel); saveErr != nil {
+					log.Printf("reindex save embedding failed (item=%s): %v", doc.ItemID, saveErr)
+					resp.Failed++
+					continue
+				}
+				resp.Succeeded++
+				if singleModel != "" {
+					resp.EmbeddingModel = singleModel
+				}
+			}
 			continue
 		}
-		if err := s.itemRepo.UpsertItemEmbedding(ctx, doc.ItemID, doc.SearchText, vec, modelName); err != nil {
-			log.Printf("reindex save embedding failed (item=%s): %v", doc.ItemID, err)
-			resp.Failed++
-			continue
-		}
-		resp.Succeeded++
-		if resp.EmbeddingModel == "" {
+
+		if modelName != "" {
 			resp.EmbeddingModel = modelName
 		}
+		for i, doc := range chunk {
+			if i >= len(vecs) {
+				resp.Failed++
+				continue
+			}
+			if saveErr := s.itemRepo.UpsertItemEmbedding(ctx, doc.ItemID, doc.SearchText, vecs[i], resp.EmbeddingModel); saveErr != nil {
+				log.Printf("reindex save embedding failed (item=%s): %v", doc.ItemID, saveErr)
+				resp.Failed++
+				continue
+			}
+			resp.Succeeded++
+		}
 	}
+
 	return resp, nil
 }
 
@@ -714,12 +758,12 @@ func (s *ItemService) refreshItemEmbeddingBestEffort(ctx context.Context, itemID
 	if s.embedder == nil || !s.embedder.Enabled() {
 		return
 	}
-	searchText, err := s.itemRepo.GetSearchTextByItemID(ctx, itemID)
+	title, searchText, err := s.itemRepo.GetSearchDocumentInputByItemID(ctx, itemID)
 	if err != nil {
 		log.Printf("refresh embedding fetch search_text failed (item=%s): %v", itemID, err)
 		return
 	}
-	vec, modelName, err := s.embedder.Embed(ctx, searchText)
+	vec, modelName, err := s.embedder.EmbedDocument(ctx, title, searchText)
 	if err != nil {
 		log.Printf("refresh embedding failed (item=%s): %v", itemID, err)
 		return

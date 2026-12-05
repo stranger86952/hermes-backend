@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/stranger86952/hermes-backend/internal/ai"
 	"github.com/stranger86952/hermes-backend/internal/model"
 )
 
@@ -66,6 +67,7 @@ type HybridItemCandidateRow struct {
 
 type ReindexDocumentRow struct {
 	ItemID     string
+	Title      string
 	SearchText string
 }
 
@@ -524,7 +526,16 @@ func (r *ItemRepository) ListHybridCandidates(ctx context.Context, f ListItemsFi
 
 		st := strings.TrimSpace(searchText.String)
 		if !searchText.Valid || st == "" {
-			st = buildItemSearchText(item.Title, description, item.CategoryName, item.SizeLabel)
+			st = buildItemSearchText(
+				item.Title,
+				description,
+				item.CategoryName,
+				item.ItemCondition,
+				item.WidthMM,
+				item.DepthMM,
+				item.HeightMM,
+				item.SizeLabel,
+			)
 		}
 
 		var vec []float32
@@ -740,7 +751,7 @@ func (r *ItemRepository) Create(ctx context.Context, p CreateItemParams) error {
 		}
 	}
 
-	searchText := buildItemSearchText(p.Title, p.Description, categoryName, p.SizeLabel)
+	searchText := buildItemSearchText(p.Title, p.Description, categoryName, p.ItemCondition, p.WidthMM, p.DepthMM, p.HeightMM, p.SizeLabel)
 	if _, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO item_search_documents (item_id, search_text, embedding, embedding_model)
@@ -968,27 +979,34 @@ func (r *ItemRepository) Update(ctx context.Context, itemID, actorUserID string,
 	}()
 
 	var (
-		sellerID      string
-		curVisibility string
-		curCategoryID uint32
-		curTitle      string
-		curDesc       string
-		curBasePrice  int
-		curSalePrice  sql.NullInt64
-		curStartsAt   sql.NullTime
-		curEndsAt     sql.NullTime
-		curSizeLabel  sql.NullString
+		sellerID         string
+		curVisibility    string
+		curCategoryID    uint32
+		curTitle         string
+		curDesc          string
+		curItemCondition string
+		curBasePrice     int
+		curSalePrice     sql.NullInt64
+		curStartsAt      sql.NullTime
+		curEndsAt        sql.NullTime
+		curWidthMM       sql.NullString
+		curDepthMM       sql.NullString
+		curHeightMM      sql.NullString
+		curSizeLabel     sql.NullString
 	)
 	err = tx.QueryRowContext(
 		ctx,
-		`SELECT seller_id, visibility, category_id, title, description, base_price, sale_price, sale_starts_at, sale_ends_at, size_label
+		`SELECT seller_id, visibility, category_id, title, description, item_condition,
+		        base_price, sale_price, sale_starts_at, sale_ends_at,
+		        width_mm, depth_mm, height_mm, size_label
 		 FROM items
 		 WHERE id = ?
 		 FOR UPDATE`,
 		itemID,
 	).Scan(
-		&sellerID, &curVisibility, &curCategoryID, &curTitle, &curDesc,
-		&curBasePrice, &curSalePrice, &curStartsAt, &curEndsAt, &curSizeLabel,
+		&sellerID, &curVisibility, &curCategoryID, &curTitle, &curDesc, &curItemCondition,
+		&curBasePrice, &curSalePrice, &curStartsAt, &curEndsAt,
+		&curWidthMM, &curDepthMM, &curHeightMM, &curSizeLabel,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1015,8 +1033,25 @@ func (r *ItemRepository) Update(ctx context.Context, itemID, actorUserID string,
 		return fmt.Errorf("query category: %w", err)
 	}
 
+	curWPtr, err := nullDecimalStringToFloatPtr(curWidthMM)
+	if err != nil {
+		return fmt.Errorf("parse cur width_mm: %w", err)
+	}
+	curDPtr, err := nullDecimalStringToFloatPtr(curDepthMM)
+	if err != nil {
+		return fmt.Errorf("parse cur depth_mm: %w", err)
+	}
+	curHPtr, err := nullDecimalStringToFloatPtr(curHeightMM)
+	if err != nil {
+		return fmt.Errorf("parse cur height_mm: %w", err)
+	}
+
 	newTitle := curTitle
 	newDesc := curDesc
+	newCondition := curItemCondition
+	newWidthMM := curWPtr
+	newDepthMM := curDPtr
+	newHeightMM := curHPtr
 	newSizeLabel := nullStringToPtr(curSizeLabel)
 	newBasePrice := curBasePrice
 	newSalePrice := nullInt64ToIntPtr(curSalePrice)
@@ -1043,6 +1078,7 @@ func (r *ItemRepository) Update(ctx context.Context, itemID, actorUserID string,
 	if p.ItemCondition.Set {
 		setClauses = append(setClauses, "item_condition = ?")
 		args = append(args, p.ItemCondition.Value)
+		newCondition = p.ItemCondition.Value
 	}
 	if p.BasePrice.Set {
 		setClauses = append(setClauses, "base_price = ?")
@@ -1098,24 +1134,33 @@ func (r *ItemRepository) Update(ctx context.Context, itemID, actorUserID string,
 		setClauses = append(setClauses, "width_mm = ?")
 		if p.WidthMM.Null {
 			args = append(args, nil)
+			newWidthMM = nil
 		} else {
-			args = append(args, p.WidthMM.Value)
+			v := p.WidthMM.Value
+			args = append(args, v)
+			newWidthMM = &v
 		}
 	}
 	if p.DepthMM.Set {
 		setClauses = append(setClauses, "depth_mm = ?")
 		if p.DepthMM.Null {
 			args = append(args, nil)
+			newDepthMM = nil
 		} else {
-			args = append(args, p.DepthMM.Value)
+			v := p.DepthMM.Value
+			args = append(args, v)
+			newDepthMM = &v
 		}
 	}
 	if p.HeightMM.Set {
 		setClauses = append(setClauses, "height_mm = ?")
 		if p.HeightMM.Null {
 			args = append(args, nil)
+			newHeightMM = nil
 		} else {
-			args = append(args, p.HeightMM.Value)
+			v := p.HeightMM.Value
+			args = append(args, v)
+			newHeightMM = &v
 		}
 	}
 	if p.WeightG.Set {
@@ -1185,7 +1230,7 @@ func (r *ItemRepository) Update(ctx context.Context, itemID, actorUserID string,
 		}
 	}
 
-	searchText := buildItemSearchText(newTitle, newDesc, categoryName, newSizeLabel)
+	searchText := buildItemSearchText(newTitle, newDesc, categoryName, newCondition, newWidthMM, newDepthMM, newHeightMM, newSizeLabel)
 	if _, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO item_search_documents (item_id, search_text, embedding, embedding_model)
@@ -1251,17 +1296,58 @@ func (r *ItemRepository) SoftDelete(ctx context.Context, itemID, actorUserID str
 // RAG / Embedding ドキュメント操作
 // ==========================================
 
-func (r *ItemRepository) GetSearchTextByItemID(ctx context.Context, itemID string) (string, error) {
-	var searchText string
+func (r *ItemRepository) GetSearchDocumentInputByItemID(ctx context.Context, itemID string) (string, string, error) {
+	var (
+		title         string
+		description   string
+		categoryName  string
+		itemCondition string
+		widthMM       sql.NullString
+		depthMM       sql.NullString
+		heightMM      sql.NullString
+		sizeLabel     sql.NullString
+		searchText    sql.NullString
+	)
 	err := r.db.QueryRowContext(
 		ctx,
-		`SELECT search_text FROM item_search_documents WHERE item_id = ?`,
+		`SELECT
+			i.title,
+			i.description,
+			c.name,
+			i.item_condition,
+			i.width_mm,
+			i.depth_mm,
+			i.height_mm,
+			i.size_label,
+			sd.search_text
+		 FROM items i
+		 INNER JOIN categories c ON c.id = i.category_id
+		 LEFT JOIN item_search_documents sd ON sd.item_id = i.id
+		 WHERE i.id = ?`,
 		itemID,
-	).Scan(&searchText)
+	).Scan(
+		&title,
+		&description,
+		&categoryName,
+		&itemCondition,
+		&widthMM,
+		&depthMM,
+		&heightMM,
+		&sizeLabel,
+		&searchText,
+	)
 	if err != nil {
-		return "", fmt.Errorf("query item_search_documents search_text: %w", err)
+		return "", "", fmt.Errorf("query search document input: %w", err)
 	}
-	return searchText, nil
+
+	st := strings.TrimSpace(searchText.String)
+	if !searchText.Valid || st == "" {
+		wPtr, _ := nullDecimalStringToFloatPtr(widthMM)
+		dPtr, _ := nullDecimalStringToFloatPtr(depthMM)
+		hPtr, _ := nullDecimalStringToFloatPtr(heightMM)
+		st = buildItemSearchText(title, description, categoryName, itemCondition, wPtr, dPtr, hPtr, nullStringToPtr(sizeLabel))
+	}
+	return title, st, nil
 }
 
 func (r *ItemRepository) UpsertItemEmbedding(ctx context.Context, itemID, searchText string, embedding []float32, embeddingModel string) error {
@@ -1286,8 +1372,10 @@ func (r *ItemRepository) UpsertItemEmbedding(ctx context.Context, itemID, search
 
 func (r *ItemRepository) ListSearchDocumentsForReindex(ctx context.Context, force bool) ([]ReindexDocumentRow, error) {
 	whereExtra := ""
+	args := make([]any, 0, 2)
 	if !force {
-		whereExtra = " AND (sd.item_id IS NULL OR sd.embedding IS NULL)"
+		whereExtra = " AND (sd.item_id IS NULL OR sd.embedding IS NULL OR sd.embedding_model IS NULL OR sd.embedding_model != ? OR JSON_LENGTH(sd.embedding) != ?)"
+		args = append(args, ai.EmbeddingModelName, ai.EmbeddingDimensions)
 	}
 
 	query := `
@@ -1296,6 +1384,10 @@ func (r *ItemRepository) ListSearchDocumentsForReindex(ctx context.Context, forc
 			i.title,
 			i.description,
 			c.name,
+			i.item_condition,
+			i.width_mm,
+			i.depth_mm,
+			i.height_mm,
 			i.size_label,
 			sd.search_text
 		FROM items i
@@ -1304,7 +1396,7 @@ func (r *ItemRepository) ListSearchDocumentsForReindex(ctx context.Context, forc
 		WHERE i.visibility != 'deleted'` + whereExtra + `
 		ORDER BY i.created_at DESC, i.id DESC
 	`
-	rows, err := r.db.QueryContext(ctx, query)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query search documents for reindex: %w", err)
 	}
@@ -1313,22 +1405,42 @@ func (r *ItemRepository) ListSearchDocumentsForReindex(ctx context.Context, forc
 	out := make([]ReindexDocumentRow, 0)
 	for rows.Next() {
 		var (
-			itemID       string
-			title        string
-			description  string
-			categoryName string
-			sizeLabel    sql.NullString
-			searchText   sql.NullString
+			itemID        string
+			title         string
+			description   string
+			categoryName  string
+			itemCondition string
+			widthMM       sql.NullString
+			depthMM       sql.NullString
+			heightMM      sql.NullString
+			sizeLabel     sql.NullString
+			searchText    sql.NullString
 		)
-		if err := rows.Scan(&itemID, &title, &description, &categoryName, &sizeLabel, &searchText); err != nil {
+		if err := rows.Scan(
+			&itemID,
+			&title,
+			&description,
+			&categoryName,
+			&itemCondition,
+			&widthMM,
+			&depthMM,
+			&heightMM,
+			&sizeLabel,
+			&searchText,
+		); err != nil {
 			return nil, fmt.Errorf("scan reindex document: %w", err)
 		}
+		wPtr, _ := nullDecimalStringToFloatPtr(widthMM)
+		dPtr, _ := nullDecimalStringToFloatPtr(depthMM)
+		hPtr, _ := nullDecimalStringToFloatPtr(heightMM)
+
 		st := strings.TrimSpace(searchText.String)
-		if !searchText.Valid || st == "" {
-			st = buildItemSearchText(title, description, categoryName, nullStringToPtr(sizeLabel))
+		if force || !searchText.Valid || st == "" {
+			st = buildItemSearchText(title, description, categoryName, itemCondition, wPtr, dPtr, hPtr, nullStringToPtr(sizeLabel))
 		}
 		out = append(out, ReindexDocumentRow{
 			ItemID:     itemID,
+			Title:      title,
 			SearchText: st,
 		})
 	}
@@ -1338,23 +1450,50 @@ func (r *ItemRepository) ListSearchDocumentsForReindex(ctx context.Context, forc
 	return out, nil
 }
 
-func buildItemSearchText(title, description, categoryName string, sizeLabel *string) string {
-	parts := make([]string, 0, 4)
+func buildItemSearchText(
+	title, description, categoryName, itemCondition string,
+	widthMM, depthMM, heightMM *float64,
+	sizeLabel *string,
+) string {
+	parts := make([]string, 0, 6)
 	if v := strings.TrimSpace(title); v != "" {
 		parts = append(parts, v)
 	}
 	if v := strings.TrimSpace(categoryName); v != "" {
-		parts = append(parts, v)
+		parts = append(parts, "カテゴリ: "+v)
+	}
+	if v := strings.TrimSpace(itemCondition); v != "" {
+		parts = append(parts, "状態: "+v)
 	}
 	if sizeLabel != nil {
 		if v := strings.TrimSpace(*sizeLabel); v != "" {
-			parts = append(parts, v)
+			parts = append(parts, "サイズ表記: "+v)
 		}
+	}
+	if dim := formatDimensionsForSearch(widthMM, depthMM, heightMM); dim != "" {
+		parts = append(parts, dim)
 	}
 	if v := strings.TrimSpace(description); v != "" {
 		parts = append(parts, v)
 	}
 	return strings.Join(parts, "\n")
+}
+
+func formatDimensionsForSearch(widthMM, depthMM, heightMM *float64) string {
+	dims := make([]string, 0, 3)
+	if widthMM != nil && *widthMM > 0 {
+		dims = append(dims, "幅"+strconv.FormatFloat(*widthMM, 'f', -1, 64)+"mm")
+	}
+	if depthMM != nil && *depthMM > 0 {
+		dims = append(dims, "奥行"+strconv.FormatFloat(*depthMM, 'f', -1, 64)+"mm")
+	}
+	if heightMM != nil && *heightMM > 0 {
+		dims = append(dims, "高さ"+strconv.FormatFloat(*heightMM, 'f', -1, 64)+"mm")
+	}
+	if len(dims) == 0 {
+		return ""
+	}
+	return "寸法: " + strings.Join(dims, " ")
 }
 
 func escapeLike(s string) string {

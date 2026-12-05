@@ -21,6 +21,27 @@ func NewOrderHandler(orderService *service.OrderService) *OrderHandler {
 	return &OrderHandler{orderService: orderService}
 }
 
+func (h *OrderHandler) Preview(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "認証が必要です。", nil)
+		return
+	}
+
+	var req model.OrderPreviewRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		middleware.WriteAppError(w, err)
+		return
+	}
+
+	res, err := h.orderService.Preview(r.Context(), userID, req)
+	if err != nil {
+		middleware.WriteAppError(w, err)
+		return
+	}
+	middleware.WriteJSON(w, http.StatusOK, res)
+}
+
 func (h *OrderHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.UserIDFromContext(r.Context())
 	if !ok {

@@ -1,6 +1,11 @@
 // File: internal/model/order.go
 package model
 
+import (
+	"encoding/json"
+	"fmt"
+)
+
 type ShippingAddress struct {
 	PostalCode string `json:"postalCode"`
 	Address    string `json:"address"`
@@ -10,8 +15,54 @@ type CreateOrderRequest struct {
 	ItemID              string           `json:"itemId"`
 	PaymentMethod       string           `json:"paymentMethod"`
 	PointsToUse         *int             `json:"pointsToUse"`
+	UsePoints           *int             `json:"usePoints"`
 	NegotiationThreadID *string          `json:"negotiationThreadId"`
+	EventID             *string          `json:"eventId"`
 	ShippingAddress     *ShippingAddress `json:"shippingAddress"`
+}
+
+// UnmarshalJSON は pointsToUse / usePoints / use_points のいずれでも受け取れるよう後方互換を担保する。
+func (r *CreateOrderRequest) UnmarshalJSON(data []byte) error {
+	type alias struct {
+		ItemID              string           `json:"itemId"`
+		PaymentMethod       string           `json:"paymentMethod"`
+		PointsToUse         *int             `json:"pointsToUse"`
+		UsePoints           *int             `json:"usePoints"`
+		UsePointsSnake      *int             `json:"use_points"`
+		NegotiationThreadID *string          `json:"negotiationThreadId"`
+		EventID             *string          `json:"eventId"`
+		ShippingAddress     *ShippingAddress `json:"shippingAddress"`
+	}
+	var aux alias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return fmt.Errorf("unmarshal CreateOrderRequest: %w", err)
+	}
+	r.ItemID = aux.ItemID
+	r.PaymentMethod = aux.PaymentMethod
+	r.NegotiationThreadID = aux.NegotiationThreadID
+	r.EventID = aux.EventID
+	r.ShippingAddress = aux.ShippingAddress
+
+	switch {
+	case aux.PointsToUse != nil:
+		r.PointsToUse = aux.PointsToUse
+		r.UsePoints = aux.PointsToUse
+	case aux.UsePoints != nil:
+		r.PointsToUse = aux.UsePoints
+		r.UsePoints = aux.UsePoints
+	case aux.UsePointsSnake != nil:
+		r.PointsToUse = aux.UsePointsSnake
+		r.UsePoints = aux.UsePointsSnake
+	}
+	return nil
+}
+
+// ResolvedPointsToUse は指定された利用ポイント数を返す（未指定時は nil）。
+func (r CreateOrderRequest) ResolvedPointsToUse() *int {
+	if r.PointsToUse != nil {
+		return r.PointsToUse
+	}
+	return r.UsePoints
 }
 
 type UpdateOrderStatusRequest struct {
@@ -49,6 +100,7 @@ type OrderSummary struct {
 	ID                 string           `json:"id"`
 	ItemID             string           `json:"itemId"`
 	Role               string           `json:"role"`
+	AppliedEventID     *string          `json:"appliedEventId"`
 	Item               OrderItemSummary `json:"item"`
 	Counterparty       OrderUserSummary `json:"counterparty"`
 	PaymentMethod      string           `json:"paymentMethod"`
@@ -78,6 +130,7 @@ type OrderDetailResponse struct {
 	BuyerID                 string           `json:"buyerId"`
 	SellerID                string           `json:"sellerId"`
 	NegotiationThreadID     *string          `json:"negotiationThreadId"`
+	AppliedEventID          *string          `json:"appliedEventId"`
 	Item                    OrderItemSummary `json:"item"`
 	Buyer                   OrderUserSummary `json:"buyer"`
 	Seller                  OrderUserSummary `json:"seller"`
@@ -89,6 +142,8 @@ type OrderDetailResponse struct {
 	PlatformFeeRate         float64          `json:"platformFeeRate"`
 	PlatformFeeAmount       int              `json:"platformFeeAmount"`
 	SellerPayoutAmount      int              `json:"sellerPayoutAmount"`
+	ExpectedEarnedPoints    int              `json:"expectedEarnedPoints"`
+	EarnedPoints            int              `json:"earnedPoints"`
 	ShippingStatus          string           `json:"shippingStatus"`
 	ShippingAddressSnapshot ShippingAddress  `json:"shippingAddressSnapshot"`
 	PurchasedBy             string           `json:"purchasedBy"`
