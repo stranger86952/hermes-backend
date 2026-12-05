@@ -18,6 +18,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/joho/godotenv"
 
+	"github.com/stranger86952/hermes-backend/internal/ai"
 	"github.com/stranger86952/hermes-backend/internal/handler"
 	"github.com/stranger86952/hermes-backend/internal/middleware"
 	"github.com/stranger86952/hermes-backend/internal/model"
@@ -27,7 +28,6 @@ import (
 
 var db *sql.DB
 
-// File: main.go
 func getEnvFirst(keys ...string) string {
 	for _, k := range keys {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
@@ -140,6 +140,14 @@ func registerMySQLTLS(caPath, certPath, keyPath string) error {
 	return mysql.RegisterTLSConfig("custom", tlsCfg)
 }
 
+func getLocalUploadDir() string {
+	uploadDir := strings.TrimSpace(os.Getenv("LOCAL_UPLOAD_DIR"))
+	if uploadDir == "" {
+		return "./uploads"
+	}
+	return uploadDir
+}
+
 func buildImageStorage(ctx context.Context) (repository.ImageStorage, error) {
 	bucketName := strings.TrimSpace(os.Getenv("GCS_BUCKET_NAME"))
 	if bucketName != "" {
@@ -147,10 +155,7 @@ func buildImageStorage(ctx context.Context) (repository.ImageStorage, error) {
 		publicBaseURL := strings.TrimSpace(os.Getenv("GCS_PUBLIC_BASE_URL"))
 		return repository.NewGCSImageStorage(ctx, bucketName, objectPrefix, publicBaseURL)
 	}
-	uploadDir := strings.TrimSpace(os.Getenv("LOCAL_UPLOAD_DIR"))
-	if uploadDir == "" {
-		uploadDir = "./uploads"
-	}
+	uploadDir := getLocalUploadDir()
 	log.Printf("INFO: GCS_BUCKET_NAME is not set; using local image storage at %s", uploadDir)
 	return repository.NewLocalImageStorage(uploadDir, "/api/v1/uploads/files")
 }
@@ -174,11 +179,12 @@ func main() {
 		log.Fatalf("Auth Middleware Setup Error: %v", err)
 	}
 
-	// 画像ストレージ初期化
+	// 画像ストレージ・Gemini クライアント初期化
 	imageStorage, err := buildImageStorage(ctx)
 	if err != nil {
 		log.Fatalf("Image Storage Setup Error: %v", err)
 	}
+	geminiClient := ai.NewGeminiClientFromEnv(getLocalUploadDir())
 
 	// 依存性注入（Repository -> Service -> Handler）
 	categoryRepo := repository.NewCategoryRepository(db)
@@ -188,6 +194,7 @@ func main() {
 	notificationRepo := repository.NewNotificationRepository(db)
 	engagementRepo := repository.NewEngagementRepository(db)
 	negotiationRepo := repository.NewNegotiationRepository(db)
+	aiRepo := repository.NewAIRepository(db)
 
 	notificationService := service.NewNotificationService(notificationRepo)
 	categoryService := service.NewCategoryService(categoryRepo)
@@ -198,6 +205,7 @@ func main() {
 	orderService := service.NewOrderService(orderRepo, notificationService)
 	engagementService := service.NewEngagementService(engagementRepo, notificationService)
 	negotiationService := service.NewNegotiationService(negotiationRepo, notificationService)
+	aiService := service.NewAIService(aiRepo, geminiClient, itemService, engagementService)
 
 	categoryHandler := handler.NewCategoryHandler(categoryService)
 	authHandler := handler.NewAuthHandler(authService, authMW)
@@ -208,6 +216,7 @@ func main() {
 	orderHandler := handler.NewOrderHandler(orderService)
 	socialHandler := handler.NewSocialHandler(engagementService, notificationService)
 	negotiationHandler := handler.NewNegotiationHandler(negotiationService)
+	aiHandler := handler.NewAIHandler(aiService)
 
 	r := chi.NewRouter()
 	r.Use(chimiddleware.RequestID)
@@ -229,7 +238,7 @@ func main() {
 		middleware.WriteJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
 
-	// /api/v1 ルーティング（Phase 0〜3）
+	// /api/v1 ルーティング（Phase 0〜4）
 	r.Route("/api/v1", func(r chi.Router) {
 		// Phase 0〜1: 認証不要
 		r.Get("/categories", categoryHandler.List)
@@ -290,6 +299,14 @@ func main() {
 			// Phase 3: 通知
 			r.Get("/notifications", socialHandler.ListNotifications)
 			r.Patch("/notifications/{notificationId}/read", socialHandler.MarkNotificationRead)
+
+			// Phase 4: AI単一窓口・出品時サイズ推定・AI設定
+			r.Get("/ai/settings", aiHandler.GetSettings)
+			r.Patch("/ai/settings", aiHandler.UpdateSettings)
+			r.Get("/ai/sessions", aiHandler.ListSessions)
+			r.Get("/ai/sessions/{sessionId}/messages", aiHandler.ListSessionMessages)
+			r.Post("/ai/estimate-size", aiHandler.EstimateSize)
+			r.Post("/ai/chat", aiHandler.Chat)
 		})
 	})
 

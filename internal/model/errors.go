@@ -39,6 +39,9 @@ const (
 	ErrCodeOfferNotFound             = "OFFER_NOT_FOUND"
 	ErrCodeOfferNotPending           = "OFFER_NOT_PENDING"
 	ErrCodeNotificationNotFound      = "NOTIFICATION_NOT_FOUND"
+	ErrCodeAISessionNotFound         = "AI_SESSION_NOT_FOUND"
+	ErrCodeAIUnavailable             = "AI_UNAVAILABLE"
+	ErrCodeAIUpstreamError           = "AI_UPSTREAM_ERROR"
 )
 
 // ErrorResponse は AGENTS.md 準拠の統一エラーレスポンス形式。
