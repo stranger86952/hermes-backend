@@ -14,7 +14,6 @@ const (
 	bm25B                = 0.75
 	rrfK                 = 60.0
 	minSemanticCosineSim = 0.45
-	fallbackSemanticSim  = 0.35
 )
 
 type HybridCandidate struct {
@@ -211,10 +210,10 @@ func RankHybrid(query string, queryVec []float32, candidates []HybridCandidate) 
 	vecSims := make([]float64, n)
 	vecIndices := make([]int, 0, n)
 	if len(queryVec) > 0 {
+		// BM25ヒット有無にかかわらず閾値は下げない。
+		// 以前はBM25ヒット0件時に 0.35 へ下げていたため、無関係な商品でも
+		// 「最も近い1件」が返ってしまっていた。
 		threshold := minSemanticCosineSim
-		if len(bm25Indices) == 0 {
-			threshold = fallbackSemanticSim
-		}
 		for i, c := range candidates {
 			sim, ok := CosineSimilarity(queryVec, c.Embedding)
 			if !ok {

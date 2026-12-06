@@ -57,6 +57,7 @@ type ItemSummary struct {
 	IsOnSale       bool              `json:"isOnSale"`
 	Visibility     string            `json:"visibility"`
 	SaleStatus     string            `json:"saleStatus"`
+	DisplayStatus  string            `json:"displayStatus"`
 	WidthMM        *float64          `json:"widthMm"`
 	DepthMM        *float64          `json:"depthMm"`
 	HeightMM       *float64          `json:"heightMm"`
@@ -92,6 +93,7 @@ type ItemDetailResponse struct {
 	IsOnSale       bool               `json:"isOnSale"`
 	Visibility     string             `json:"visibility"`
 	SaleStatus     string             `json:"saleStatus"`
+	DisplayStatus  string             `json:"displayStatus"`
 	WidthMM        *float64           `json:"widthMm"`
 	DepthMM        *float64           `json:"depthMm"`
 	HeightMM       *float64           `json:"heightMm"`
@@ -190,6 +192,16 @@ type ResolvedBasePrice struct {
 	Source            string // "negotiation" | "seller_sale" | "base"
 	IsNegotiatedPrice bool
 	IsSellerSale      bool
+}
+
+// ComputeDisplayStatus は表示用の単一ステータスを返す。
+// 公開されていない商品では公開軸 (visibility) を優先し、公開中の商品では販売軸 (sale_status) を返す。
+// これにより、下書き商品に「販売中」と表示されるような矛盾を防ぐ。
+func ComputeDisplayStatus(visibility, saleStatus string) string {
+	if visibility != "public" {
+		return visibility
+	}
+	return saleStatus
 }
 
 // ComputeEffectivePrice は現在時刻における有効商品価格とセール適用中フラグを算出する。

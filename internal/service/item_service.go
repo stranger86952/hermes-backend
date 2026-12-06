@@ -212,7 +212,9 @@ func (s *ItemService) List(ctx context.Context, in ListItemsInput) (*model.ItemL
 
 	items := make([]model.ItemSummary, 0, len(rows))
 	for _, row := range rows {
-		items = append(items, row.Summary)
+		summary := row.Summary
+		summary.DisplayStatus = model.ComputeDisplayStatus(summary.Visibility, summary.SaleStatus)
+		items = append(items, summary)
 	}
 
 	return &model.ItemListResponse{
@@ -283,7 +285,9 @@ func (s *ItemService) listHybrid(ctx context.Context, filter repository.ListItem
 
 	items := make([]model.ItemSummary, 0, end-offset)
 	for _, r := range ranked[offset:end] {
-		items = append(items, candidateRows[r.Index].Summary)
+		summary := candidateRows[r.Index].Summary
+		summary.DisplayStatus = model.ComputeDisplayStatus(summary.Visibility, summary.SaleStatus)
+		items = append(items, summary)
 	}
 
 	return &model.ItemListResponse{
@@ -369,6 +373,7 @@ func (s *ItemService) Create(ctx context.Context, sellerID string, req model.Cre
 	}
 
 	images := validateImageInputs(req.Images, fieldErrors)
+	validatePublishable(visibility, len(images), fieldErrors)
 
 	if len(fieldErrors) > 0 {
 		return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "入力内容を確認してください。", fieldErrors)
@@ -443,6 +448,8 @@ func (s *ItemService) GetDetail(ctx context.Context, itemID, viewerUserID string
 		detail.IsLiked = isLiked
 		detail.IsWishlisted = isWishlisted
 	}
+
+	detail.DisplayStatus = model.ComputeDisplayStatus(detail.Visibility, detail.SaleStatus)
 
 	return detail, nil
 }
@@ -632,6 +639,27 @@ func (s *ItemService) Update(ctx context.Context, itemID, actorUserID string, re
 		} else {
 			validated := validateImageInputs(req.Images.Value, fieldErrors)
 			params.Images = model.Optional[[]model.ItemImageInput]{Set: true, Value: validated}
+		}
+	}
+
+	// B1: 公開への切替や公開中商品の画像全削除を、更新後の状態で検証する。
+	// 既存商品が取得できない / 他人の商品の場合はここでは判定せず、
+	// 後段の repo.Update が返す 404 / 403 を優先する。
+	if _, hasImageErr := fieldErrors["images"]; !hasImageErr {
+		if existing, fetchErr := s.itemRepo.FindDetailByID(ctx, itemID, time.Now().UTC()); fetchErr == nil && existing.SellerID == actorUserID {
+			effectiveVisibility := existing.Visibility
+			if params.Visibility.Set {
+				effectiveVisibility = params.Visibility.Value
+			}
+			effectiveImageCount := len(existing.Images)
+			if req.Images.Set {
+				if req.Images.Null {
+					effectiveImageCount = 0
+				} else if params.Images.Set {
+					effectiveImageCount = len(params.Images.Value)
+				}
+			}
+			validatePublishable(effectiveVisibility, effectiveImageCount, fieldErrors)
 		}
 	}
 
@@ -885,6 +913,18 @@ func (s *ItemService) refreshItemEmbeddingBestEffort(ctx context.Context, itemID
 	if err := s.itemRepo.UpsertItemEmbedding(ctx, itemID, searchText, vec, modelName); err != nil {
 		log.Printf("refresh embedding save failed (item=%s): %v", itemID, err)
 	}
+}
+
+// validatePublishable は、公開 (public) にする商品に画像が1枚以上あることを保証する。
+// 画像自体の形式エラーが既にある場合はそちらを優先し、上書きしない。
+func validatePublishable(visibility string, imageCount int, fieldErrors map[string]any) {
+	if visibility != "public" || imageCount > 0 {
+		return
+	}
+	if _, exists := fieldErrors["images"]; exists {
+		return
+	}
+	fieldErrors["images"] = "公開する場合は商品画像を1枚以上登録してください。"
 }
 
 func isAllowedItemVisibility(v string) bool {
