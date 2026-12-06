@@ -83,6 +83,147 @@ func NewOrderRepository(db *sql.DB) *OrderRepository {
 	return &OrderRepository{db: db}
 }
 
+// OrderPricingResult は PreviewOrder / CreateOrder 共通の価格計算結果。
+type OrderPricingResult struct {
+	ResolvedBase         model.ResolvedBasePrice
+	DiscountAmount       int
+	AfterDiscountPrice   int
+	PointsUsed           int
+	TotalPaidAmount      int
+	PlatformFeeAmount    int
+	SellerPayoutAmount   int
+	BaseRewardPoints     int
+	ExpectedEarnedPoints int
+}
+
+// ComputeOrderPricing は確定した基準価格・イベント割引・利用ポイント・ポイント倍率から
+// プレビューと購入確定の双方で1円もズレない同一計算結果を返す。
+func ComputeOrderPricing(
+	resolvedBase model.ResolvedBasePrice,
+	discountAmount int,
+	paymentMethod string,
+	requestedPointsToUse *int,
+	pointMultiplier float64,
+) (OrderPricingResult, error) {
+	if discountAmount < 0 {
+		discountAmount = 0
+	}
+	if discountAmount > resolvedBase.Price {
+		discountAmount = resolvedBase.Price
+	}
+
+	afterDiscountPrice := resolvedBase.Price - discountAmount
+	if afterDiscountPrice < 0 {
+		afterDiscountPrice = 0
+	}
+
+	pointsToUse := 0
+	if requestedPointsToUse != nil {
+		pointsToUse = *requestedPointsToUse
+	} else if paymentMethod == "points" {
+		pointsToUse = afterDiscountPrice
+	}
+
+	if pointsToUse < 0 || pointsToUse > afterDiscountPrice {
+		return OrderPricingResult{}, ErrPointsExceedItemPrice
+	}
+	if paymentMethod == "points" && pointsToUse != afterDiscountPrice {
+		return OrderPricingResult{}, ErrPointsPaymentMismatch
+	}
+
+	totalPaidAmount := afterDiscountPrice - pointsToUse
+	platformFeeAmount := afterDiscountPrice * platformFeePercent / 100
+	sellerPayoutAmount := afterDiscountPrice - platformFeeAmount
+	baseRewardPoints, expectedEarnedPoints := computeEarnedRewardPoints(afterDiscountPrice, pointMultiplier)
+
+	return OrderPricingResult{
+		ResolvedBase:         resolvedBase,
+		DiscountAmount:       discountAmount,
+		AfterDiscountPrice:   afterDiscountPrice,
+		PointsUsed:           pointsToUse,
+		TotalPaidAmount:      totalPaidAmount,
+		PlatformFeeAmount:    platformFeeAmount,
+		SellerPayoutAmount:   sellerPayoutAmount,
+		BaseRewardPoints:     baseRewardPoints,
+		ExpectedEarnedPoints: expectedEarnedPoints,
+	}, nil
+}
+
+// resolveNegotiationAgreementTx は二者間交渉の合意価格を解決する。
+// requestedThreadID 明示時は厳格検証を行い、未指定時でも同一購入者・商品の合意済みスレッドがあれば最優先で自動適用する。
+func resolveNegotiationAgreementTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	itemID, buyerID, sellerID string,
+	requestedThreadID *string,
+	forUpdate bool,
+) (*string, *int, error) {
+	lockClause := ""
+	if forUpdate {
+		lockClause = " FOR UPDATE"
+	}
+
+	if requestedThreadID != nil && strings.TrimSpace(*requestedThreadID) != "" {
+		threadID := strings.TrimSpace(*requestedThreadID)
+		var (
+			ntItemID      string
+			ntBuyerID     string
+			ntSellerID    string
+			ntAgreedPrice sql.NullInt64
+			ntStatus      string
+		)
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT item_id, buyer_id, seller_id, agreed_price, status
+			 FROM negotiation_threads
+			 WHERE id = ?`+lockClause,
+			threadID,
+		).Scan(&ntItemID, &ntBuyerID, &ntSellerID, &ntAgreedPrice, &ntStatus)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, nil, ErrNegotiationNotFound
+			}
+			return nil, nil, fmt.Errorf("query negotiation thread: %w", err)
+		}
+		if ntBuyerID != buyerID {
+			return nil, nil, ErrNegotiationForbidden
+		}
+		if ntItemID != itemID || ntSellerID != sellerID {
+			return nil, nil, ErrInvalidNegotiationThread
+		}
+		if ntStatus != "agreed" || !ntAgreedPrice.Valid || ntAgreedPrice.Int64 <= 0 {
+			return nil, nil, ErrNegotiationNotAgreed
+		}
+		agreed := int(ntAgreedPrice.Int64)
+		return &threadID, &agreed, nil
+	}
+
+	// threadID 未指定でも、対象商品・購入者間の合意済みスレッドがあれば最優先適用する
+	var (
+		threadID      string
+		ntAgreedPrice sql.NullInt64
+	)
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT id, agreed_price
+		 FROM negotiation_threads
+		 WHERE item_id = ? AND buyer_id = ? AND seller_id = ? AND status = 'agreed' AND agreed_price IS NOT NULL AND agreed_price > 0
+		 LIMIT 1`+lockClause,
+		itemID, buyerID, sellerID,
+	).Scan(&threadID, &ntAgreedPrice)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, nil
+		}
+		return nil, nil, fmt.Errorf("query agreed negotiation thread: %w", err)
+	}
+	if !ntAgreedPrice.Valid || ntAgreedPrice.Int64 <= 0 {
+		return nil, nil, nil
+	}
+	agreed := int(ntAgreedPrice.Int64)
+	return &threadID, &agreed, nil
+}
+
 // PreviewOrder は購入実行時と同一ロジックで価格・割引・利用ポイント・獲得予定ポイントを算出して返す。
 func (r *OrderRepository) PreviewOrder(ctx context.Context, p PreviewOrderParams) (*model.OrderPreviewResponse, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -136,61 +277,39 @@ func (r *OrderRepository) PreviewOrder(ctx context.Context, p PreviewOrderParams
 		warnings = append(warnings, "この商品は現在購入できません。")
 	}
 
-	var (
-		itemPrice         int
-		isNegotiatedPrice bool
-	)
-	if p.NegotiationThreadID != nil && strings.TrimSpace(*p.NegotiationThreadID) != "" {
-		threadID := strings.TrimSpace(*p.NegotiationThreadID)
-		var (
-			ntItemID      string
-			ntBuyerID     string
-			ntSellerID    string
-			ntAgreedPrice sql.NullInt64
-			ntStatus      string
-		)
-		err = tx.QueryRowContext(
-			ctx,
-			`SELECT item_id, buyer_id, seller_id, agreed_price, status
-			 FROM negotiation_threads
-			 WHERE id = ?`,
-			threadID,
-		).Scan(&ntItemID, &ntBuyerID, &ntSellerID, &ntAgreedPrice, &ntStatus)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, ErrNegotiationNotFound
-			}
-			return nil, fmt.Errorf("query negotiation thread for preview: %w", err)
-		}
-		if ntBuyerID != p.BuyerID {
-			return nil, ErrNegotiationForbidden
-		}
-		if ntItemID != p.ItemID || ntSellerID != sellerID {
-			return nil, ErrInvalidNegotiationThread
-		}
-		if ntStatus != "agreed" || !ntAgreedPrice.Valid || ntAgreedPrice.Int64 <= 0 {
-			return nil, ErrNegotiationNotAgreed
-		}
-		itemPrice = int(ntAgreedPrice.Int64)
-		isNegotiatedPrice = true
-	} else {
-		itemPrice, _ = model.ComputeEffectivePrice(
-			basePrice,
-			nullInt64ToIntPtr(salePrice),
-			nullTimeToPtr(saleStartsAt),
-			nullTimeToPtr(saleEndsAt),
-			nowUTC,
-		)
+	// 1. 基準価格決定（優先順位: 交渉合意 > 出品者セール > 通常価格）
+	_, agreedPrice, err := resolveNegotiationAgreementTx(ctx, tx, p.ItemID, p.BuyerID, sellerID, p.NegotiationThreadID, false)
+	if err != nil {
+		return nil, err
 	}
+	salePricePtr := nullInt64ToIntPtr(salePrice)
+	resolvedBase := model.ResolveOrderBasePrice(
+		basePrice,
+		salePricePtr,
+		nullTimeToPtr(saleStartsAt),
+		nullTimeToPtr(saleEndsAt),
+		agreedPrice,
+		nowUTC,
+	)
 
-	appliedEvent, discountAmount, err := ResolveApplicableDiscountEventTx(ctx, tx, p.EventID, itemPrice, categoryID, nowUTC)
+	// 2. イベント割引・ポイント倍率を基準価格に対して一貫適用
+	appliedEvent, discountAmount, err := ResolveApplicableDiscountEventTx(ctx, tx, p.EventID, resolvedBase.Price, categoryID, nowUTC)
+	if err != nil {
+		return nil, err
+	}
+	multEvent, pointMultiplier, err := FindActivePointMultiplierEventTx(ctx, tx, nowUTC)
 	if err != nil {
 		return nil, err
 	}
 
-	afterDiscountPrice := itemPrice - discountAmount
-	if afterDiscountPrice < 0 {
-		afterDiscountPrice = 0
+	paymentMethod := strings.TrimSpace(p.PaymentMethod)
+	if paymentMethod == "" {
+		paymentMethod = "wallet_balance"
+	}
+
+	pricing, err := ComputeOrderPricing(resolvedBase, discountAmount, paymentMethod, p.PointsToUse, pointMultiplier)
+	if err != nil {
+		return nil, err
 	}
 
 	var (
@@ -209,69 +328,44 @@ func (r *OrderRepository) PreviewOrder(ctx context.Context, p PreviewOrderParams
 	}
 
 	maxUsablePoints := buyerPoints
-	if afterDiscountPrice < maxUsablePoints {
-		maxUsablePoints = afterDiscountPrice
+	if pricing.AfterDiscountPrice < maxUsablePoints {
+		maxUsablePoints = pricing.AfterDiscountPrice
 	}
 
-	paymentMethod := strings.TrimSpace(p.PaymentMethod)
-	if paymentMethod == "" {
-		paymentMethod = "wallet_balance"
-	}
-
-	pointsToUse := 0
-	if p.PointsToUse != nil {
-		pointsToUse = *p.PointsToUse
-	} else if paymentMethod == "points" {
-		pointsToUse = afterDiscountPrice
-	}
-
-	if pointsToUse < 0 || pointsToUse > afterDiscountPrice {
-		return nil, ErrPointsExceedItemPrice
-	}
-	if paymentMethod == "points" && pointsToUse != afterDiscountPrice {
-		return nil, ErrPointsPaymentMismatch
-	}
-	if buyerPoints < pointsToUse {
+	if buyerPoints < pricing.PointsUsed {
 		canPurchase = false
 		warnings = append(warnings, "保有ポイントが不足しています。")
 	}
-
-	totalPaidAmount := afterDiscountPrice - pointsToUse
-	if paymentMethod == "wallet_balance" && buyerBalance < totalPaidAmount {
+	if paymentMethod == "wallet_balance" && buyerBalance < pricing.TotalPaidAmount {
 		canPurchase = false
 		warnings = append(warnings, "ウォレット残高が不足しています。")
 	}
-
-	platformFeeAmount := afterDiscountPrice * platformFeePercent / 100
-	sellerPayoutAmount := afterDiscountPrice - platformFeeAmount
-
-	multEvent, pointMultiplier, err := FindActivePointMultiplierEventTx(ctx, tx, nowUTC)
-	if err != nil {
-		return nil, err
-	}
-	baseRewardPoints, expectedEarnedPoints := computeEarnedRewardPoints(afterDiscountPrice, pointMultiplier)
 
 	return &model.OrderPreviewResponse{
 		ItemID:                 p.ItemID,
 		ItemTitle:              title,
 		OriginalPrice:          basePrice,
-		BasePrice:              itemPrice,
-		IsNegotiatedPrice:      isNegotiatedPrice,
+		BasePrice:              pricing.ResolvedBase.Price,
+		PriceSource:            pricing.ResolvedBase.Source,
+		IsNegotiatedPrice:      pricing.ResolvedBase.IsNegotiatedPrice,
+		IsSellerSaleApplied:    pricing.ResolvedBase.IsSellerSale,
+		SalePrice:              salePricePtr,
+		SaleEndsAt:             nullTimeToRFC3339Ptr(saleEndsAt),
 		AppliedEvent:           appliedEvent,
 		AppliedMultiplierEvent: multEvent,
-		DiscountAmount:         discountAmount,
-		AfterDiscountPrice:     afterDiscountPrice,
+		DiscountAmount:         pricing.DiscountAmount,
+		AfterDiscountPrice:     pricing.AfterDiscountPrice,
 		AvailablePoints:        buyerPoints,
 		AvailableBalance:       buyerBalance,
 		MaxUsablePoints:        maxUsablePoints,
-		PointsUsed:             pointsToUse,
-		TotalPaidAmount:        totalPaidAmount,
+		PointsUsed:             pricing.PointsUsed,
+		TotalPaidAmount:        pricing.TotalPaidAmount,
 		PlatformFeeRate:        platformFeeRateDecimal,
-		PlatformFeeAmount:      platformFeeAmount,
-		SellerPayoutAmount:     sellerPayoutAmount,
-		BaseRewardPoints:       baseRewardPoints,
+		PlatformFeeAmount:      pricing.PlatformFeeAmount,
+		SellerPayoutAmount:     pricing.SellerPayoutAmount,
+		BaseRewardPoints:       pricing.BaseRewardPoints,
 		PointMultiplier:        pointMultiplier,
-		ExpectedEarnedPoints:   expectedEarnedPoints,
+		ExpectedEarnedPoints:   pricing.ExpectedEarnedPoints,
 		CanPurchase:            canPurchase,
 		ValidationWarnings:     warnings,
 	}, nil
@@ -321,58 +415,22 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 		return ErrItemNotAvailable
 	}
 
-	// 2. 基準商品価格を決定（negotiationThreadId 指定時は合意価格を検証・適用）
-	var (
-		itemPrice       int
-		appliedThreadID *string
-	)
-	if p.NegotiationThreadID != nil && strings.TrimSpace(*p.NegotiationThreadID) != "" {
-		threadID := strings.TrimSpace(*p.NegotiationThreadID)
-		var (
-			ntItemID      string
-			ntBuyerID     string
-			ntSellerID    string
-			ntAgreedPrice sql.NullInt64
-			ntStatus      string
-		)
-		err = tx.QueryRowContext(
-			ctx,
-			`SELECT item_id, buyer_id, seller_id, agreed_price, status
-			 FROM negotiation_threads
-			 WHERE id = ?
-			 FOR UPDATE`,
-			threadID,
-		).Scan(&ntItemID, &ntBuyerID, &ntSellerID, &ntAgreedPrice, &ntStatus)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrNegotiationNotFound
-			}
-			return fmt.Errorf("lock negotiation thread for order: %w", err)
-		}
-		if ntBuyerID != p.BuyerID {
-			return ErrNegotiationForbidden
-		}
-		if ntItemID != p.ItemID || ntSellerID != sellerID {
-			return ErrInvalidNegotiationThread
-		}
-		if ntStatus != "agreed" || !ntAgreedPrice.Valid || ntAgreedPrice.Int64 <= 0 {
-			return ErrNegotiationNotAgreed
-		}
-
-		itemPrice = int(ntAgreedPrice.Int64)
-		appliedThreadID = &threadID
-	} else {
-		itemPrice, _ = model.ComputeEffectivePrice(
-			basePrice,
-			nullInt64ToIntPtr(salePrice),
-			nullTimeToPtr(saleStartsAt),
-			nullTimeToPtr(saleEndsAt),
-			nowUTC,
-		)
+	// 2. 基準商品価格を決定（優先順位: 1. 交渉合意 > 2. 有効な出品者セール > 3. 通常価格）
+	appliedThreadID, agreedPrice, err := resolveNegotiationAgreementTx(ctx, tx, p.ItemID, p.BuyerID, sellerID, p.NegotiationThreadID, true)
+	if err != nil {
+		return err
 	}
+	resolvedBase := model.ResolveOrderBasePrice(
+		basePrice,
+		nullInt64ToIntPtr(salePrice),
+		nullTimeToPtr(saleStartsAt),
+		nullTimeToPtr(saleEndsAt),
+		agreedPrice,
+		nowUTC,
+	)
 
 	// 3. 開催中イベント割引の検証・算出
-	appliedEvent, discountAmount, err := ResolveApplicableDiscountEventTx(ctx, tx, p.EventID, itemPrice, categoryID, nowUTC)
+	appliedEvent, discountAmount, err := ResolveApplicableDiscountEventTx(ctx, tx, p.EventID, resolvedBase.Price, categoryID, nowUTC)
 	if err != nil {
 		return err
 	}
@@ -382,33 +440,13 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 		appliedEventID = &eid
 	}
 
-	afterDiscountPrice := itemPrice - discountAmount
-	if afterDiscountPrice < 0 {
-		afterDiscountPrice = 0
+	// 4. PreviewOrder と完全同一の計算関数で金額・ポイント・手数料を確定
+	pricing, err := ComputeOrderPricing(resolvedBase, discountAmount, p.PaymentMethod, p.PointsToUse, 1.0)
+	if err != nil {
+		return err
 	}
 
-	// 4. ポイント利用額と支払額を検証・算出
-	pointsToUse := 0
-	if p.PointsToUse != nil {
-		pointsToUse = *p.PointsToUse
-	} else if p.PaymentMethod == "points" {
-		pointsToUse = afterDiscountPrice
-	}
-
-	if pointsToUse < 0 || pointsToUse > afterDiscountPrice {
-		return ErrPointsExceedItemPrice
-	}
-	if p.PaymentMethod == "points" && pointsToUse != afterDiscountPrice {
-		return ErrPointsPaymentMismatch
-	}
-
-	totalPaidAmount := afterDiscountPrice - pointsToUse
-
-	// 5. 手数料・運営利益・出品者売上を確定値として算出
-	platformFeeAmount := afterDiscountPrice * platformFeePercent / 100
-	sellerPayoutAmount := afterDiscountPrice - platformFeeAmount
-
-	// 配送先スナップショットを決定（未指定時は user_private_profiles を参照）
+	// 5. 配送先スナップショットを決定（未指定時は user_private_profiles を参照）
 	addr := model.ShippingAddress{}
 	if p.ShippingAddress != nil {
 		addr.PostalCode = strings.TrimSpace(p.ShippingAddress.PostalCode)
@@ -460,23 +498,23 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 		return fmt.Errorf("lock buyer wallet: %w", err)
 	}
 
-	if buyerPoints < pointsToUse {
+	if buyerPoints < pricing.PointsUsed {
 		return ErrInsufficientPoints
 	}
 
 	balanceSpent := 0
 	if p.PaymentMethod == "wallet_balance" {
-		if buyerBalance < totalPaidAmount {
+		if buyerBalance < pricing.TotalPaidAmount {
 			return ErrInsufficientBalance
 		}
-		balanceSpent = totalPaidAmount
+		balanceSpent = pricing.TotalPaidAmount
 	}
 
-	if balanceSpent > 0 || pointsToUse > 0 {
+	if balanceSpent > 0 || pricing.PointsUsed > 0 {
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE user_wallets SET balance = balance - ?, points = points - ? WHERE user_id = ?`,
-			balanceSpent, pointsToUse, p.BuyerID,
+			balanceSpent, pricing.PointsUsed, p.BuyerID,
 		); err != nil {
 			return fmt.Errorf("deduct buyer wallet: %w", err)
 		}
@@ -502,8 +540,8 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 			shipping_status, shipping_address_snapshot, purchased_by
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_shipment', ?, ?)`,
 		p.OrderID, p.ItemID, p.BuyerID, sellerID, appliedThreadID, appliedEventID,
-		p.PaymentMethod, itemPrice, discountAmount, pointsToUse, totalPaidAmount,
-		platformFeeRateDecimal, platformFeeAmount, sellerPayoutAmount,
+		p.PaymentMethod, pricing.ResolvedBase.Price, pricing.DiscountAmount, pricing.PointsUsed, pricing.TotalPaidAmount,
+		platformFeeRateDecimal, pricing.PlatformFeeAmount, pricing.SellerPayoutAmount,
 		string(addrSnapshotBytes), purchasedBy,
 	); err != nil {
 		return fmt.Errorf("insert orders: %w", err)
@@ -520,12 +558,12 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 			return fmt.Errorf("insert balance wallet_transaction: %w", err)
 		}
 	}
-	if pointsToUse > 0 {
+	if pricing.PointsUsed > 0 {
 		if _, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO wallet_transactions (id, user_id, currency_type, amount_delta, reason, order_id, event_id)
 			 VALUES (?, ?, 'points', ?, 'purchase', ?, ?)`,
-			uuid.NewString(), p.BuyerID, -pointsToUse, p.OrderID, appliedEventID,
+			uuid.NewString(), p.BuyerID, -pricing.PointsUsed, p.OrderID, appliedEventID,
 		); err != nil {
 			return fmt.Errorf("insert points wallet_transaction: %w", err)
 		}

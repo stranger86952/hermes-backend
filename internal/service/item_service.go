@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -51,17 +52,20 @@ type ItemService struct {
 	itemRepo       *repository.ItemRepository
 	engagementRepo *repository.EngagementRepository
 	embedder       ai.Embedder
+	notifySvc      *NotificationService
 }
 
 func NewItemService(
 	itemRepo *repository.ItemRepository,
 	engagementRepo *repository.EngagementRepository,
 	embedder ai.Embedder,
+	notifySvc *NotificationService,
 ) *ItemService {
 	return &ItemService{
 		itemRepo:       itemRepo,
 		engagementRepo: engagementRepo,
 		embedder:       embedder,
+		notifySvc:      notifySvc,
 	}
 }
 
@@ -675,6 +679,116 @@ func (s *ItemService) Delete(ctx context.Context, itemID, actorUserID string) er
 		return model.WrapInternalError(err)
 	}
 	return nil
+}
+
+// SetSale は出品者本人によるセール価格・期間の設定と、いいね／ウィッシュリスト登録者への値下げ通知を行う。
+func (s *ItemService) SetSale(ctx context.Context, itemID, actorUserID string, req model.SetItemSaleRequest) (*model.ItemDetailResponse, error) {
+	if strings.TrimSpace(itemID) == "" {
+		return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+	}
+
+	fieldErrors := map[string]any{}
+
+	if req.SalePrice == nil && req.DiscountPercent == nil {
+		fieldErrors["salePrice"] = "salePrice または discountPercent のいずれかを指定してください。"
+	}
+	if req.SalePrice != nil && req.DiscountPercent != nil {
+		fieldErrors["discountPercent"] = "salePrice と discountPercent は同時に指定できません。どちらか一方を指定してください。"
+	}
+	if req.SalePrice != nil && *req.SalePrice < 1 {
+		fieldErrors["salePrice"] = "salePriceは1円以上の整数で指定してください。"
+	}
+	if req.DiscountPercent != nil && (*req.DiscountPercent < 1 || *req.DiscountPercent > 99) {
+		fieldErrors["discountPercent"] = "discountPercentは1〜99の整数で指定してください。"
+	}
+
+	nowUTC := time.Now().UTC()
+
+	startsAt := nowUTC
+	if req.StartsAt != nil && strings.TrimSpace(*req.StartsAt) != "" {
+		parsed, err := parseISO8601(*req.StartsAt)
+		if err != nil {
+			fieldErrors["startsAt"] = "startsAtはISO 8601形式で指定してください。"
+		} else {
+			startsAt = parsed
+		}
+	}
+
+	var endsAt time.Time
+	if strings.TrimSpace(req.EndsAt) == "" {
+		fieldErrors["endsAt"] = "endsAt（セール終了日時）は必須です。"
+	} else {
+		parsed, err := parseISO8601(req.EndsAt)
+		if err != nil {
+			fieldErrors["endsAt"] = "endsAtはISO 8601形式で指定してください。"
+		} else {
+			endsAt = parsed
+		}
+	}
+
+	if !endsAt.IsZero() {
+		if !endsAt.After(nowUTC) {
+			fieldErrors["endsAt"] = "endsAtは現在より未来の日時を指定してください。"
+		}
+		if !startsAt.Before(endsAt) {
+			fieldErrors["startsAt"] = "startsAtはendsAtより前の日時を指定してください。"
+		}
+	}
+
+	if len(fieldErrors) > 0 {
+		return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "入力内容を確認してください。", fieldErrors)
+	}
+
+	saleResult, err := s.itemRepo.SetSale(ctx, itemID, actorUserID, req.SalePrice, req.DiscountPercent, startsAt, endsAt)
+	if err != nil {
+		var appErr *model.AppError
+		if errors.As(err, &appErr) {
+			return nil, appErr
+		}
+		switch {
+		case errors.Is(err, repository.ErrItemNotFound):
+			return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+		case errors.Is(err, repository.ErrItemForbidden):
+			return nil, model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "この商品のセールを設定する権限がありません。", nil)
+		case errors.Is(err, repository.ErrItemNotAvailable):
+			return nil, model.NewAppError(http.StatusConflict, model.ErrCodeItemNotAvailable, "販売中（on_sale）の商品のみセールを設定できます。", nil)
+		default:
+			return nil, model.WrapInternalError(err)
+		}
+	}
+
+	// いいね／ウィッシュリスト登録者へ値下げ通知を送信（ベストエフォート）
+	for _, recipientID := range saleResult.RecipientUserIDs {
+		s.notifySvc.NotifyBestEffort(ctx, CreateNotificationInput{
+			UserID:           recipientID,
+			NotificationType: "item_price_drop",
+			Title:            "チェック中の商品がセール中です",
+			Body:             fmt.Sprintf("「%s」が ¥%d から ¥%d に値下げされました。", saleResult.ItemTitle, saleResult.BasePrice, saleResult.SalePrice),
+			LinkURL:          "/items/" + itemID,
+		})
+	}
+
+	return s.GetDetail(ctx, itemID, actorUserID)
+}
+
+// ClearSale は出品者本人によるセール解除を行う。
+func (s *ItemService) ClearSale(ctx context.Context, itemID, actorUserID string) (*model.ItemDetailResponse, error) {
+	if strings.TrimSpace(itemID) == "" {
+		return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+	}
+
+	if err := s.itemRepo.ClearSale(ctx, itemID, actorUserID); err != nil {
+		switch {
+		case errors.Is(err, repository.ErrItemNotFound):
+			return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeItemNotFound, "商品が見つかりません。", nil)
+		case errors.Is(err, repository.ErrItemForbidden):
+			return nil, model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "この商品のセールを解除する権限がありません。", nil)
+		default:
+			return nil, model.WrapInternalError(err)
+		}
+	}
+
+	return s.GetDetail(ctx, itemID, actorUserID)
 }
 
 // ReindexSearchDocuments は未ベクトル化・旧モデル・次元不一致（force=true 時は全件）の商品を gemini-embedding-001 (768次元) で一括ベクトル化する。

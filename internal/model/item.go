@@ -3,6 +3,7 @@ package model
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -50,6 +51,8 @@ type ItemSummary struct {
 	ThumbnailURL   *string           `json:"thumbnailUrl"`
 	BasePrice      int               `json:"basePrice"`
 	SalePrice      *int              `json:"salePrice"`
+	SaleStartsAt   *string           `json:"saleStartsAt"`
+	SaleEndsAt     *string           `json:"saleEndsAt"`
 	EffectivePrice int               `json:"effectivePrice"`
 	IsOnSale       bool              `json:"isOnSale"`
 	Visibility     string            `json:"visibility"`
@@ -144,9 +147,54 @@ type UpdateItemRequest struct {
 	Images        Optional[[]ItemImageInput] `json:"images"`
 }
 
+// SetItemSaleRequest は出品者によるセール設定リクエスト（PUT /api/v1/items/{itemId}/sale）。
+type SetItemSaleRequest struct {
+	SalePrice       *int    `json:"salePrice"`
+	DiscountPercent *int    `json:"discountPercent"`
+	StartsAt        *string `json:"startsAt"`
+	EndsAt          string  `json:"endsAt"`
+}
+
+// UnmarshalJSON は startsAt/saleStartsAt、endsAt/saleEndsAt の別名も安全に受け入れる。
+func (r *SetItemSaleRequest) UnmarshalJSON(data []byte) error {
+	type alias struct {
+		SalePrice       *int    `json:"salePrice"`
+		DiscountPercent *int    `json:"discountPercent"`
+		StartsAt        *string `json:"startsAt"`
+		SaleStartsAt    *string `json:"saleStartsAt"`
+		EndsAt          *string `json:"endsAt"`
+		SaleEndsAt      *string `json:"saleEndsAt"`
+	}
+	var aux alias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return fmt.Errorf("unmarshal SetItemSaleRequest: %w", err)
+	}
+	r.SalePrice = aux.SalePrice
+	r.DiscountPercent = aux.DiscountPercent
+	if aux.StartsAt != nil {
+		r.StartsAt = aux.StartsAt
+	} else if aux.SaleStartsAt != nil {
+		r.StartsAt = aux.SaleStartsAt
+	}
+	if aux.EndsAt != nil {
+		r.EndsAt = *aux.EndsAt
+	} else if aux.SaleEndsAt != nil {
+		r.EndsAt = *aux.SaleEndsAt
+	}
+	return nil
+}
+
+// ResolvedBasePrice は優先順位（1:交渉合意 > 2:出品者セール > 3:通常価格）に基づく基準価格解決結果。
+type ResolvedBasePrice struct {
+	Price             int
+	Source            string // "negotiation" | "seller_sale" | "base"
+	IsNegotiatedPrice bool
+	IsSellerSale      bool
+}
+
 // ComputeEffectivePrice は現在時刻における有効商品価格とセール適用中フラグを算出する。
 func ComputeEffectivePrice(basePrice int, salePrice *int, saleStartsAt, saleEndsAt *time.Time, now time.Time) (int, bool) {
-	if salePrice == nil {
+	if salePrice == nil || *salePrice <= 0 || *salePrice >= basePrice {
 		return basePrice, false
 	}
 	if saleStartsAt != nil && now.Before(*saleStartsAt) {
@@ -156,4 +204,38 @@ func ComputeEffectivePrice(basePrice int, salePrice *int, saleStartsAt, saleEnds
 		return basePrice, false
 	}
 	return *salePrice, true
+}
+
+// ResolveOrderBasePrice は注文・プレビュー双方で使用する統一基準価格決定ロジック。
+// 優先順位: 1. 交渉合意価格 -> 2. 有効な出品者セール価格 -> 3. 通常価格
+func ResolveOrderBasePrice(
+	basePrice int,
+	salePrice *int,
+	saleStartsAt, saleEndsAt *time.Time,
+	agreedPrice *int,
+	now time.Time,
+) ResolvedBasePrice {
+	if agreedPrice != nil && *agreedPrice > 0 {
+		return ResolvedBasePrice{
+			Price:             *agreedPrice,
+			Source:            "negotiation",
+			IsNegotiatedPrice: true,
+			IsSellerSale:      false,
+		}
+	}
+	effPrice, isOnSale := ComputeEffectivePrice(basePrice, salePrice, saleStartsAt, saleEndsAt, now)
+	if isOnSale {
+		return ResolvedBasePrice{
+			Price:             effPrice,
+			Source:            "seller_sale",
+			IsNegotiatedPrice: false,
+			IsSellerSale:      true,
+		}
+	}
+	return ResolvedBasePrice{
+		Price:             basePrice,
+		Source:            "base",
+		IsNegotiatedPrice: false,
+		IsSellerSale:      false,
+	}
 }

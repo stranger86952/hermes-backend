@@ -48,6 +48,8 @@ const (
 	ErrCodeAIUnavailable             = "AI_UNAVAILABLE"
 	ErrCodeAIUpstreamError           = "AI_UPSTREAM_ERROR"
 	ErrCodeAgentTaskNotFound         = "AGENT_TASK_NOT_FOUND"
+	ErrCodeSupportTicketNotFound     = "SUPPORT_TICKET_NOT_FOUND"
+	ErrCodeSupportTicketClosed       = "SUPPORT_TICKET_CLOSED"
 )
 
 // ErrorResponse は AGENTS.md 準拠の統一エラーレスポンス形式。

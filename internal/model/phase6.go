@@ -106,7 +106,11 @@ type OrderPreviewResponse struct {
 	ItemTitle              string   `json:"itemTitle"`
 	OriginalPrice          int      `json:"originalPrice"`
 	BasePrice              int      `json:"basePrice"`
+	PriceSource            string   `json:"priceSource"` // "negotiation" | "seller_sale" | "base"
 	IsNegotiatedPrice      bool     `json:"isNegotiatedPrice"`
+	IsSellerSaleApplied    bool     `json:"isSellerSaleApplied"`
+	SalePrice              *int     `json:"salePrice"`
+	SaleEndsAt             *string  `json:"saleEndsAt"`
 	AppliedEvent           *Event   `json:"appliedEvent"`
 	AppliedMultiplierEvent *Event   `json:"appliedMultiplierEvent"`
 	DiscountAmount         int      `json:"discountAmount"`

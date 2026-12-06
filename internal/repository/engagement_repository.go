@@ -358,6 +358,8 @@ func (r *EngagementRepository) queryWishlists(ctx context.Context, userID, filte
 			i.sale_ends_at,
 			CASE
 				WHEN i.sale_price IS NOT NULL
+				 AND i.sale_price > 0
+				 AND i.sale_price < i.base_price
 				 AND (i.sale_starts_at IS NULL OR i.sale_starts_at <= ?)
 				 AND (i.sale_ends_at IS NULL OR i.sale_ends_at >= ?)
 				THEN i.sale_price
@@ -472,13 +474,16 @@ func (r *EngagementRepository) queryWishlists(ctx context.Context, userID, filte
 		e.Item.ID = e.ItemID
 		e.Item.ThumbnailURL = nullStringToPtr(thumbnailURL)
 		e.Item.SalePrice = nullInt64ToIntPtr(salePrice)
-		_, isOnSale := model.ComputeEffectivePrice(
+		e.Item.SaleStartsAt = nullTimeToRFC3339Ptr(saleStartsAt)
+		e.Item.SaleEndsAt = nullTimeToRFC3339Ptr(saleEndsAt)
+		effPrice, isOnSale := model.ComputeEffectivePrice(
 			e.Item.BasePrice,
 			e.Item.SalePrice,
 			nullTimeToPtr(saleStartsAt),
 			nullTimeToPtr(saleEndsAt),
 			now,
 		)
+		e.Item.EffectivePrice = effPrice
 		e.Item.IsOnSale = isOnSale
 		e.Item.WidthMM = wPtr
 		e.Item.DepthMM = dPtr

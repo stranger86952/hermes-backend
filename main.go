@@ -86,6 +86,7 @@ func main() {
 	aiRepo := repository.NewAIRepository(db)
 	agentRepo := repository.NewAgentRepository(db)
 	phase6Repo := repository.NewPhase6Repository(db)
+	supportRepo := repository.NewSupportRepository(db)
 
 	// Services
 	notificationService := service.NewNotificationService(notificationRepo)
@@ -93,7 +94,7 @@ func main() {
 	authService := service.NewAuthService(userRepo)
 	userService := service.NewUserService(userRepo)
 	uploadService := service.NewUploadService(imageStorage)
-	itemService := service.NewItemService(itemRepo, engagementRepo, embedder)
+	itemService := service.NewItemService(itemRepo, engagementRepo, embedder, notificationService)
 	orderService := service.NewOrderService(orderRepo, notificationService)
 	engagementService := service.NewEngagementService(engagementRepo, notificationService)
 	negotiationService := service.NewNegotiationService(negotiationRepo, notificationService)
@@ -109,6 +110,7 @@ func main() {
 	)
 	aiService := service.NewAIService(aiRepo, geminiClient, itemService, engagementService, agentService)
 	phase6Service := service.NewPhase6Service(phase6Repo)
+	supportService := service.NewSupportService(supportRepo, notificationService)
 
 	// Handlers
 	categoryHandler := handler.NewCategoryHandler(categoryService)
@@ -122,6 +124,7 @@ func main() {
 	aiHandler := handler.NewAIHandler(aiService)
 	agentHandler := handler.NewAgentHandler(agentService)
 	phase6Handler := handler.NewPhase6Handler(phase6Service)
+	supportHandler := handler.NewSupportHandler(supportService)
 
 	// Router
 	r := chi.NewRouter()
@@ -190,10 +193,12 @@ func main() {
 			r.Get("/me/invites", phase6Handler.GetMyReferrals)
 			r.Post("/orders/preview", orderHandler.Preview)
 
-			// Phase 2: 商品・取引・評価
+			// Phase 2 & 7: 商品・出品者セール・取引・評価
 			r.Post("/items", itemHandler.Create)
 			r.Patch("/items/{itemId}", itemHandler.Update)
 			r.Delete("/items/{itemId}", itemHandler.Delete)
+			r.Put("/items/{itemId}/sale", itemHandler.SetSale)
+			r.Delete("/items/{itemId}/sale", itemHandler.ClearSale)
 
 			r.Post("/orders", orderHandler.Create)
 			r.Get("/orders", orderHandler.List)
@@ -234,6 +239,19 @@ func main() {
 			r.Delete("/agents/tasks/{taskId}", agentHandler.DeleteTask)
 			r.Get("/agents/tasks/{taskId}/logs", agentHandler.ListLogs)
 			r.Post("/agents/tasks/{taskId}/run", agentHandler.RunTask)
+
+			// Phase 7: 運営への連絡（SSOT /support/tickets 正本 + /support/inquiries エイリアス）
+			r.Post("/support/tickets", supportHandler.CreateTicket)
+			r.Get("/support/tickets", supportHandler.ListTickets)
+			r.Get("/support/tickets/{ticketId}", supportHandler.GetTicketDetail)
+			r.Get("/support/tickets/{ticketId}/messages", supportHandler.ListMessages)
+			r.Post("/support/tickets/{ticketId}/messages", supportHandler.CreateMessage)
+
+			r.Post("/support/inquiries", supportHandler.CreateTicket)
+			r.Get("/support/inquiries", supportHandler.ListTickets)
+			r.Get("/support/inquiries/{ticketId}", supportHandler.GetTicketDetail)
+			r.Get("/support/inquiries/{ticketId}/messages", supportHandler.ListMessages)
+			r.Post("/support/inquiries/{ticketId}/messages", supportHandler.CreateMessage)
 		})
 	}
 

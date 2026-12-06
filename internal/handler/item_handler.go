@@ -171,6 +171,46 @@ func (h *ItemHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// SetSale は PUT /api/v1/items/{itemId}/sale を処理する。
+func (h *ItemHandler) SetSale(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "認証が必要です。", nil)
+		return
+	}
+
+	var req model.SetItemSaleRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		middleware.WriteAppError(w, err)
+		return
+	}
+
+	itemID := chi.URLParam(r, "itemId")
+	detail, err := h.itemService.SetSale(r.Context(), itemID, userID, req)
+	if err != nil {
+		middleware.WriteAppError(w, err)
+		return
+	}
+	middleware.WriteJSON(w, http.StatusOK, detail)
+}
+
+// ClearSale は DELETE /api/v1/items/{itemId}/sale を処理する。
+func (h *ItemHandler) ClearSale(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "認証が必要です。", nil)
+		return
+	}
+
+	itemID := chi.URLParam(r, "itemId")
+	detail, err := h.itemService.ClearSale(r.Context(), itemID, userID)
+	if err != nil {
+		middleware.WriteAppError(w, err)
+		return
+	}
+	middleware.WriteJSON(w, http.StatusOK, detail)
+}
+
 // Reindex は POST /api/v1/internal/search/reindex を処理する。
 // SCHEDULER_SECRET 設定時は X-Scheduler-Secret 一致を要求し、未設定のローカル環境では認証済みユーザーによる実行を許可する。
 func (h *ItemHandler) Reindex(w http.ResponseWriter, r *http.Request) {

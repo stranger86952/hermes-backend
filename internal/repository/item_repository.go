@@ -240,6 +240,8 @@ func (r *ItemRepository) List(ctx context.Context, f ListItemsFilter) ([]ListIte
 				i.sale_ends_at,
 				CASE
 					WHEN i.sale_price IS NOT NULL
+					 AND i.sale_price > 0
+					 AND i.sale_price < i.base_price
 					 AND (i.sale_starts_at IS NULL OR i.sale_starts_at <= ?)
 					 AND (i.sale_ends_at IS NULL OR i.sale_ends_at >= ?)
 					THEN i.sale_price
@@ -383,6 +385,8 @@ func (r *ItemRepository) ListHybridCandidates(ctx context.Context, f ListItemsFi
 				i.sale_ends_at,
 				CASE
 					WHEN i.sale_price IS NOT NULL
+					 AND i.sale_price > 0
+					 AND i.sale_price < i.base_price
 					 AND (i.sale_starts_at IS NULL OR i.sale_starts_at <= ?)
 					 AND (i.sale_ends_at IS NULL OR i.sale_ends_at >= ?)
 					THEN i.sale_price
@@ -497,13 +501,16 @@ func (r *ItemRepository) ListHybridCandidates(ctx context.Context, f ListItemsFi
 
 		item.ThumbnailURL = nullStringToPtr(thumbnailURL)
 		item.SalePrice = nullInt64ToIntPtr(salePrice)
-		_, isOnSale := model.ComputeEffectivePrice(
+		item.SaleStartsAt = nullTimeToRFC3339Ptr(saleStartsAt)
+		item.SaleEndsAt = nullTimeToRFC3339Ptr(saleEndsAt)
+		effPrice, isOnSale := model.ComputeEffectivePrice(
 			item.BasePrice,
 			item.SalePrice,
 			nullTimeToPtr(saleStartsAt),
 			nullTimeToPtr(saleEndsAt),
 			now,
 		)
+		item.EffectivePrice = effPrice
 		item.IsOnSale = isOnSale
 		item.WidthMM = wPtr
 		item.DepthMM = dPtr
@@ -676,13 +683,16 @@ func scanListItemSummary(rows *sql.Rows, now time.Time) (ListItemsRow, error) {
 
 	item.ThumbnailURL = nullStringToPtr(thumbnailURL)
 	item.SalePrice = nullInt64ToIntPtr(salePrice)
-	_, isOnSale := model.ComputeEffectivePrice(
+	item.SaleStartsAt = nullTimeToRFC3339Ptr(saleStartsAt)
+	item.SaleEndsAt = nullTimeToRFC3339Ptr(saleEndsAt)
+	effPrice, isOnSale := model.ComputeEffectivePrice(
 		item.BasePrice,
 		item.SalePrice,
 		nullTimeToPtr(saleStartsAt),
 		nullTimeToPtr(saleEndsAt),
 		now,
 	)
+	item.EffectivePrice = effPrice
 	item.IsOnSale = isOnSale
 	item.WidthMM = wPtr
 	item.DepthMM = dPtr
@@ -1284,6 +1294,180 @@ func (r *ItemRepository) SoftDelete(ctx context.Context, itemID, actorUserID str
 
 	if _, err := tx.ExecContext(ctx, `UPDATE items SET visibility = 'deleted' WHERE id = ?`, itemID); err != nil {
 		return fmt.Errorf("soft delete item: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit tx: %w", err)
+	}
+	return nil
+}
+
+type SetSaleResult struct {
+	ItemTitle        string
+	BasePrice        int
+	SalePrice        int
+	RecipientUserIDs []string
+}
+
+// SetSale は出品者本人・販売中商品をロック検証した上でセール価格と期間を設定し、値下げ通知対象ユーザーID一覧を返す。
+func (r *ItemRepository) SetSale(
+	ctx context.Context,
+	itemID, actorUserID string,
+	salePrice *int,
+	discountPercent *int,
+	startsAt, endsAt time.Time,
+) (*SetSaleResult, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var (
+		sellerID   string
+		title      string
+		visibility string
+		saleStatus string
+		basePrice  int
+	)
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT seller_id, title, visibility, sale_status, base_price
+		 FROM items
+		 WHERE id = ?
+		 FOR UPDATE`,
+		itemID,
+	).Scan(&sellerID, &title, &visibility, &saleStatus, &basePrice)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrItemNotFound
+		}
+		return nil, fmt.Errorf("lock item for set sale: %w", err)
+	}
+	if visibility == "deleted" {
+		return nil, ErrItemNotFound
+	}
+	if sellerID != actorUserID {
+		return nil, ErrItemForbidden
+	}
+	if saleStatus != "on_sale" {
+		return nil, ErrItemNotAvailable
+	}
+
+	var resolvedSalePrice int
+	switch {
+	case salePrice != nil:
+		resolvedSalePrice = *salePrice
+	case discountPercent != nil:
+		resolvedSalePrice = basePrice * (100 - *discountPercent) / 100
+	default:
+		return nil, model.NewAppError(
+			http.StatusBadRequest,
+			model.ErrCodeValidationError,
+			"salePrice または discountPercent のいずれかを指定してください。",
+			map[string]any{"salePrice": "required if discountPercent is not set"},
+		)
+	}
+
+	if resolvedSalePrice < 1 || resolvedSalePrice >= basePrice {
+		return nil, model.NewAppError(
+			http.StatusBadRequest,
+			model.ErrCodeValidationError,
+			"セール価格は1円以上かつ通常価格（basePrice）未満にしてください。",
+			map[string]any{
+				"salePrice": fmt.Sprintf("must satisfy 1 <= salePrice < %d", basePrice),
+			},
+		)
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE items
+		 SET sale_price = ?, sale_starts_at = ?, sale_ends_at = ?
+		 WHERE id = ?`,
+		resolvedSalePrice, startsAt.UTC(), endsAt.UTC(), itemID,
+	); err != nil {
+		return nil, fmt.Errorf("update item sale: %w", err)
+	}
+
+	// いいねまたはウィッシュリスト登録ユーザー（重複排除・出品者除外）を取得
+	rows, err := tx.QueryContext(
+		ctx,
+		`SELECT user_id FROM likes WHERE item_id = ? AND user_id != ?
+		 UNION
+		 SELECT user_id FROM wishlists WHERE item_id = ? AND user_id != ?`,
+		itemID, actorUserID, itemID, actorUserID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query sale notification recipients: %w", err)
+	}
+	recipients := make([]string, 0)
+	for rows.Next() {
+		var uid string
+		if scanErr := rows.Scan(&uid); scanErr != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan sale recipient user_id: %w", scanErr)
+		}
+		recipients = append(recipients, uid)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("iterate sale recipients: %w", err)
+	}
+	rows.Close()
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit tx: %w", err)
+	}
+
+	return &SetSaleResult{
+		ItemTitle:        title,
+		BasePrice:        basePrice,
+		SalePrice:        resolvedSalePrice,
+		RecipientUserIDs: recipients,
+	}, nil
+}
+
+// ClearSale は出品者本人の設定中セールを解除する。
+func (r *ItemRepository) ClearSale(ctx context.Context, itemID, actorUserID string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var (
+		sellerID   string
+		visibility string
+	)
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT seller_id, visibility FROM items WHERE id = ? FOR UPDATE`,
+		itemID,
+	).Scan(&sellerID, &visibility)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrItemNotFound
+		}
+		return fmt.Errorf("lock item for clear sale: %w", err)
+	}
+	if visibility == "deleted" {
+		return ErrItemNotFound
+	}
+	if sellerID != actorUserID {
+		return ErrItemForbidden
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE items SET sale_price = NULL, sale_starts_at = NULL, sale_ends_at = NULL WHERE id = ?`,
+		itemID,
+	); err != nil {
+		return fmt.Errorf("clear item sale: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
