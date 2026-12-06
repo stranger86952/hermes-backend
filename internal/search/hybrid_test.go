@@ -25,3 +25,38 @@ func TestRankHybridBM25HitReturnsResult(t *testing.T) {
 		t.Fatal("expected at least one result")
 	}
 }
+
+// ベクトルのみの採用は「絶対下限」と「最上位からの近さ」の両方で決まる。
+// 最上位 0.95 に対して 0.90 は範囲内 (採用)、0.60 は下限以上でも範囲外 (不採用)。
+func TestRankHybridVecOnlyRelativeBand(t *testing.T) {
+	queryVec := []float32{1, 0}
+	candidates := []HybridCandidate{
+		{ID: "top", SearchText: "alpha", Embedding: []float32{0.95, 0.3122}},
+		{ID: "near", SearchText: "beta", Embedding: []float32{0.90, 0.4359}},
+		{ID: "far", SearchText: "gamma", Embedding: []float32{0.60, 0.80}},
+	}
+	got := RankHybrid("クエリ", queryVec, candidates)
+	ids := map[string]bool{}
+	for _, r := range got {
+		ids[r.ID] = true
+	}
+	if !ids["top"] || !ids["near"] {
+		t.Fatalf("expected top and near to be included, got %v", ids)
+	}
+	if ids["far"] {
+		t.Fatalf("expected far to be excluded, got %v", ids)
+	}
+}
+
+// 全候補の類似度が低いナンセンスなクエリでは結果を返さない。
+func TestRankHybridAllLowSimilarityReturnsEmpty(t *testing.T) {
+	queryVec := []float32{1, 0}
+	candidates := []HybridCandidate{
+		{ID: "a", SearchText: "alpha", Embedding: []float32{0.5, 0.8660}},
+		{ID: "b", SearchText: "beta", Embedding: []float32{0.4, 0.9165}},
+	}
+	got := RankHybrid("クエリ", queryVec, candidates)
+	if len(got) != 0 {
+		t.Fatalf("expected no results, got %d", len(got))
+	}
+}

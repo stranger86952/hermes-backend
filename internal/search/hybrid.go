@@ -14,6 +14,10 @@ const (
 	bm25B                = 0.75
 	rrfK                 = 60.0
 	minSemanticCosineSim = 0.45
+	// ベクトルのみで候補に採用する絶対下限。これ未満は無関係として扱う。
+	vecOnlyFloorSim = 0.55
+	// ベクトルのみで採用する相対条件: 最上位の類似度からこの範囲以内。
+	vecOnlyBandSim = 0.06
 )
 
 type HybridCandidate struct {
@@ -210,18 +214,33 @@ func RankHybrid(query string, queryVec []float32, candidates []HybridCandidate) 
 	vecSims := make([]float64, n)
 	vecIndices := make([]int, 0, n)
 	if len(queryVec) > 0 {
-		// BM25ヒット有無にかかわらず閾値は下げない。
-		// 以前はBM25ヒット0件時に 0.35 へ下げていたため、無関係な商品でも
-		// 「最も近い1件」が返ってしまっていた。
-		threshold := minSemanticCosineSim
+		// まず全候補の類似度を計算し、最上位値を把握する。
+		topSim := 0.0
 		for i, c := range candidates {
 			sim, ok := CosineSimilarity(queryVec, c.Embedding)
 			if !ok {
 				continue
 			}
 			vecSims[i] = sim
-			// BM25ヒット済みまたは意味的類似度が閾値以上の候補をベクトル順位へ含める
-			if sim >= threshold || (bm25Scores[i] > 0 && sim > 0) {
+			if sim > topSim {
+				topSim = sim
+			}
+		}
+		// 埋め込みの類似度は無関係なテキスト同士でも高めに出るため、
+		// ベクトルのみで採用する場合は絶対下限と最上位からの近さの
+		// 両方を満たすことを求める。BM25 ヒットがある候補は語彙的な
+		// 裏付けがあるため、従来どおり緩めに扱う。
+		vecOnlyThreshold := math.Max(vecOnlyFloorSim, topSim-vecOnlyBandSim)
+		for i := range candidates {
+			sim := vecSims[i]
+			if sim <= 0 {
+				continue
+			}
+			if bm25Scores[i] > 0 {
+				if sim >= minSemanticCosineSim {
+					vecIndices = append(vecIndices, i)
+				}
+			} else if sim >= vecOnlyThreshold {
 				vecIndices = append(vecIndices, i)
 			}
 		}
