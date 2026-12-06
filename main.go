@@ -19,6 +19,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
 	"github.com/go-sql-driver/mysql"
+	"github.com/joho/godotenv"
 
 	"github.com/stranger86952/hermes-backend/internal/ai"
 	"github.com/stranger86952/hermes-backend/internal/handler"
@@ -29,6 +30,8 @@ import (
 )
 
 func main() {
+	_ = godotenv.Load()
+
 	db, err := initDB()
 	if err != nil {
 		log.Fatalf("DB Connection Error: %v", err)
