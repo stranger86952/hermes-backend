@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -231,6 +232,33 @@ func (s *AIService) EstimateSize(ctx context.Context, req model.EstimateSizeRequ
 	return s.estimateSizeInternal(ctx, imageURLs, req.Title, req.Description, categoryHint)
 }
 
+// parseEstimateBBoxes は Gemini が返した objectBboxes を寛容に解釈する。
+// 座標が小数で返ることがあるため float64 で受けて四捨五入し、
+// 解釈できない要素は捨てる (範囲の不整合で推定全体を失敗させない)。
+func parseEstimateBBoxes(raw []json.RawMessage) []model.EstimateObjectBBox {
+	out := make([]model.EstimateObjectBBox, 0, len(raw))
+	for _, entry := range raw {
+		var f struct {
+			ImageIndex float64 `json:"imageIndex"`
+			XMin       float64 `json:"xMin"`
+			YMin       float64 `json:"yMin"`
+			XMax       float64 `json:"xMax"`
+			YMax       float64 `json:"yMax"`
+		}
+		if err := json.Unmarshal(entry, &f); err != nil {
+			continue
+		}
+		out = append(out, model.EstimateObjectBBox{
+			ImageIndex: int(math.Round(f.ImageIndex)),
+			XMin:       int(math.Round(f.XMin)),
+			YMin:       int(math.Round(f.YMin)),
+			XMax:       int(math.Round(f.XMax)),
+			YMax:       int(math.Round(f.YMax)),
+		})
+	}
+	return out
+}
+
 func (s *AIService) estimateSizeInternal(ctx context.Context, imageURLs []string, title, description, categoryName string) (*model.EstimateSizeResponse, error) {
 	parts := make([]ai.Part, 0, len(imageURLs)+1)
 	loadedImages := 0
@@ -292,9 +320,32 @@ func (s *AIService) estimateSizeInternal(ctx context.Context, imageURLs []string
 	}
 
 	rawJSON := extractJSONBlock(ai.ExtractText(resp))
+	// objectBboxes は本体と切り離して解釈する。座標が小数で返ったり
+	// 形が想定と違ったりしても、サイズ推定全体は失敗させない。
 	var out model.EstimateSizeResponse
-	if err := json.Unmarshal([]byte(rawJSON), &out); err != nil {
-		log.Printf("gemini estimate-size invalid json: %v (raw=%s)", err, rawJSON)
+	decoded := false
+	var wire struct {
+		model.EstimateSizeResponse
+		ObjectBBoxes []json.RawMessage `json:"objectBboxes"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &wire); err == nil {
+		out = wire.EstimateSizeResponse
+		out.ObjectBBoxes = parseEstimateBBoxes(wire.ObjectBBoxes)
+		decoded = true
+	} else {
+		// objectBboxes キーを取り除いて本体だけ再挑戦する
+		var m map[string]json.RawMessage
+		if json.Unmarshal([]byte(rawJSON), &m) == nil {
+			delete(m, "objectBboxes")
+			if trimmed, merr := json.Marshal(m); merr == nil {
+				if json.Unmarshal(trimmed, &out) == nil {
+					decoded = true
+				}
+			}
+		}
+	}
+	if !decoded {
+		log.Printf("gemini estimate-size invalid json: (raw=%s)", rawJSON)
 		return nil, model.NewAppError(http.StatusBadGateway, model.ErrCodeAIUpstreamError, "AIの推定結果を解析できませんでした。", nil)
 	}
 
