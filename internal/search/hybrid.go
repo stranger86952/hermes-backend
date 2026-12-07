@@ -15,9 +15,12 @@ const (
 	rrfK                 = 60.0
 	minSemanticCosineSim = 0.45
 	// ベクトルのみで候補に採用する絶対下限。これ未満は無関係として扱う。
-	vecOnlyFloorSim = 0.55
+	vecOnlyFloorSim = 0.62
 	// ベクトルのみで採用する相対条件: 最上位の類似度からこの範囲以内。
-	vecOnlyBandSim = 0.06
+	vecOnlyBandSim = 0.03
+	// ベクトルのみで採用する順位の上限。類似度が密集していても
+	// 上位数件だけに絞るための条件。
+	vecOnlyMaxRank = 10
 )
 
 type HybridCandidate struct {
@@ -226,10 +229,30 @@ func RankHybrid(query string, queryVec []float32, candidates []HybridCandidate) 
 				topSim = sim
 			}
 		}
-		// 埋め込みの類似度は無関係なテキスト同士でも高めに出るため、
-		// ベクトルのみで採用する場合は絶対下限と最上位からの近さの
-		// 両方を満たすことを求める。BM25 ヒットがある候補は語彙的な
-		// 裏付けがあるため、従来どおり緩めに扱う。
+		// 埋め込みの類似度は無関係なテキスト同士でも高めに出て密集するため、
+		// ベクトルのみで採用する場合は「絶対下限」「最上位からの近さ」
+		// 「類似度順位の上限」の3つをすべて満たすことを求める。
+		// BM25 ヒットがある候補は語彙的な裏付けがあるため、従来どおり緩めに扱う。
+		allBySim := make([]int, 0, n)
+		for i := range candidates {
+			if vecSims[i] > 0 {
+				allBySim = append(allBySim, i)
+			}
+		}
+		sort.Slice(allBySim, func(a, b int) bool {
+			ia, ib := allBySim[a], allBySim[b]
+			if vecSims[ia] != vecSims[ib] {
+				return vecSims[ia] > vecSims[ib]
+			}
+			if !candidates[ia].CreatedAt.Equal(candidates[ib].CreatedAt) {
+				return candidates[ia].CreatedAt.After(candidates[ib].CreatedAt)
+			}
+			return candidates[ia].ID > candidates[ib].ID
+		})
+		simRank := make(map[int]int, len(allBySim))
+		for r, docIdx := range allBySim {
+			simRank[docIdx] = r + 1
+		}
 		vecOnlyThreshold := math.Max(vecOnlyFloorSim, topSim-vecOnlyBandSim)
 		for i := range candidates {
 			sim := vecSims[i]
@@ -240,7 +263,7 @@ func RankHybrid(query string, queryVec []float32, candidates []HybridCandidate) 
 				if sim >= minSemanticCosineSim {
 					vecIndices = append(vecIndices, i)
 				}
-			} else if sim >= vecOnlyThreshold {
+			} else if sim >= vecOnlyThreshold && simRank[i] <= vecOnlyMaxRank {
 				vecIndices = append(vecIndices, i)
 			}
 		}

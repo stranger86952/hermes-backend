@@ -1,6 +1,9 @@
 package search
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 // BM25ヒットがなく類似度も低い候補は、無関係として返さない。
 func TestRankHybridNoBM25HitLowSimilarityReturnsEmpty(t *testing.T) {
@@ -26,14 +29,14 @@ func TestRankHybridBM25HitReturnsResult(t *testing.T) {
 	}
 }
 
-// ベクトルのみの採用は「絶対下限」と「最上位からの近さ」の両方で決まる。
-// 最上位 0.95 に対して 0.90 は範囲内 (採用)、0.60 は下限以上でも範囲外 (不採用)。
+// ベクトルのみの採用は「絶対下限」「最上位からの近さ」「順位上限」で決まる。
+// 最上位 0.95 に対して 0.935 は帯域内 (採用)、0.90 は帯域外 (不採用)。
 func TestRankHybridVecOnlyRelativeBand(t *testing.T) {
 	queryVec := []float32{1, 0}
 	candidates := []HybridCandidate{
 		{ID: "top", SearchText: "alpha", Embedding: []float32{0.95, 0.3122}},
-		{ID: "near", SearchText: "beta", Embedding: []float32{0.90, 0.4359}},
-		{ID: "far", SearchText: "gamma", Embedding: []float32{0.60, 0.80}},
+		{ID: "near", SearchText: "beta", Embedding: []float32{0.935, 0.3546}},
+		{ID: "far", SearchText: "gamma", Embedding: []float32{0.90, 0.4359}},
 	}
 	got := RankHybrid("クエリ", queryVec, candidates)
 	ids := map[string]bool{}
@@ -45,6 +48,24 @@ func TestRankHybridVecOnlyRelativeBand(t *testing.T) {
 	}
 	if ids["far"] {
 		t.Fatalf("expected far to be excluded, got %v", ids)
+	}
+}
+
+// 帯域内に候補が密集していても、ベクトルのみ候補は上位10件までに限られる。
+func TestRankHybridVecOnlyRankCap(t *testing.T) {
+	queryVec := []float32{1, 0}
+	candidates := []HybridCandidate{}
+	for k := 0; k < 15; k++ {
+		s := 0.95 - 0.002*float64(k)
+		candidates = append(candidates, HybridCandidate{
+			ID:         string(rune('a' + k)),
+			SearchText: "alpha",
+			Embedding:  []float32{float32(s), float32(math.Sqrt(1 - s*s))},
+		})
+	}
+	got := RankHybrid("クエリ", queryVec, candidates)
+	if len(got) != vecOnlyMaxRank {
+		t.Fatalf("expected %d results, got %d", vecOnlyMaxRank, len(got))
 	}
 }
 
