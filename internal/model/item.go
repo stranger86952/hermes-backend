@@ -19,10 +19,11 @@ type ItemImage struct {
 }
 
 type ItemImageInput struct {
-	ImageURL     string `json:"imageUrl"`
-	DisplayOrder int    `json:"displayOrder"`
-	WidthPX      *int   `json:"widthPx"`
-	HeightPX     *int   `json:"heightPx"`
+	ImageURL     string           `json:"imageUrl"`
+	DisplayOrder int              `json:"displayOrder"`
+	WidthPX      *int             `json:"widthPx"`
+	HeightPX     *int             `json:"heightPx"`
+	ObjectBBox   *json.RawMessage `json:"objectBbox"`
 }
 
 type ItemSellerSummary struct {

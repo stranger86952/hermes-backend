@@ -753,9 +753,9 @@ func (r *ItemRepository) Create(ctx context.Context, p CreateItemParams) error {
 	for _, img := range p.Images {
 		if _, err := tx.ExecContext(
 			ctx,
-			`INSERT INTO item_images (id, item_id, image_url, display_order, width_px, height_px)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
-			uuid.NewString(), p.ItemID, img.ImageURL, img.DisplayOrder, img.WidthPX, img.HeightPX,
+			`INSERT INTO item_images (id, item_id, image_url, display_order, width_px, height_px, object_bbox)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			uuid.NewString(), p.ItemID, img.ImageURL, img.DisplayOrder, img.WidthPX, img.HeightPX, normalizeObjectBBox(img.ObjectBBox),
 		); err != nil {
 			return fmt.Errorf("insert item_images: %w", err)
 		}
@@ -1230,9 +1230,9 @@ func (r *ItemRepository) Update(ctx context.Context, itemID, actorUserID string,
 			for _, img := range p.Images.Value {
 				if _, err := tx.ExecContext(
 					ctx,
-					`INSERT INTO item_images (id, item_id, image_url, display_order, width_px, height_px)
-					 VALUES (?, ?, ?, ?, ?, ?)`,
-					uuid.NewString(), itemID, img.ImageURL, img.DisplayOrder, img.WidthPX, img.HeightPX,
+					`INSERT INTO item_images (id, item_id, image_url, display_order, width_px, height_px, object_bbox)
+					 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+					uuid.NewString(), itemID, img.ImageURL, img.DisplayOrder, img.WidthPX, img.HeightPX, normalizeObjectBBox(img.ObjectBBox),
 				); err != nil {
 					return fmt.Errorf("reinsert item_images: %w", err)
 				}
@@ -1632,6 +1632,45 @@ func (r *ItemRepository) ListSearchDocumentsForReindex(ctx context.Context, forc
 		return nil, fmt.Errorf("iterate reindex documents: %w", err)
 	}
 	return out, nil
+}
+
+// normalizeObjectBBox はクライアントから渡された object_bbox を検証し、
+// 正規化した JSON ({"xMin":..,"yMin":..,"xMax":..,"yMax":..}、0-1000) を返す。
+// 形式が不正な場合は nil (NULL) を返し、不正値で INSERT を失敗させない。
+func normalizeObjectBBox(raw *json.RawMessage) any {
+	if raw == nil {
+		return nil
+	}
+	var bb struct {
+		XMin *int `json:"xMin"`
+		YMin *int `json:"yMin"`
+		XMax *int `json:"xMax"`
+		YMax *int `json:"yMax"`
+	}
+	if err := json.Unmarshal(*raw, &bb); err != nil || bb.XMin == nil || bb.YMin == nil || bb.XMax == nil || bb.YMax == nil {
+		return nil
+	}
+	clamp := func(v int) int {
+		if v < 0 {
+			return 0
+		}
+		if v > 1000 {
+			return 1000
+		}
+		return v
+	}
+	xMin, yMin := clamp(*bb.XMin), clamp(*bb.YMin)
+	xMax, yMax := clamp(*bb.XMax), clamp(*bb.YMax)
+	if xMax <= xMin || yMax <= yMin {
+		return nil
+	}
+	out, err := json.Marshal(map[string]int{
+		"xMin": xMin, "yMin": yMin, "xMax": xMax, "yMax": yMax,
+	})
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
 func buildItemSearchText(

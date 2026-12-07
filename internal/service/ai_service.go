@@ -247,6 +247,7 @@ func (s *AIService) estimateSizeInternal(ctx context.Context, imageURLs []string
 	promptText := fmt.Sprintf(
 		`あなたはフリマアプリ「Hermes」の出品支援AIです。
 提供された商品画像（%d枚）およびヒント情報から、商品の外寸（ミリメートル）、重量（グラム）、適切な出品タイトル・商品説明文を現実的に推定し、必ず指定JSON形式のみで出力してください。
+また、各画像について「画像の中に写っている商品本体の範囲」を特定し、寸法はその範囲の商品について推定してください（画像全体や背景・周囲の物ではなく、写っている商品そのものが対象です）。
 
 ヒント情報:
 - 商品名ヒント: %s
@@ -263,7 +264,10 @@ func (s *AIService) estimateSizeInternal(ctx context.Context, imageURLs []string
   "confidence": string,     // "high" | "medium" | "low"
   "reasoning": string,      // 推定根拠を日本語1〜2文で簡潔に
   "suggestedTitle": string, // 出品に使える自然な日本語商品名（40文字以内）
-  "suggestedDescription": string // 出品に使える丁寧な日本語説明文（150文字以内）
+  "suggestedDescription": string, // 出品に使える丁寧な日本語説明文（150文字以内）
+  "objectBboxes": [ // 各画像内の商品本体の範囲（0-1000の正規化座標、画像の左上が原点）。画像の並び順に対する imageIndex で対応付ける
+    {"imageIndex": integer, "xMin": integer, "yMin": integer, "xMax": integer, "yMax": integer}
+  ]
 }`,
 		loadedImages,
 		nonEmptyOrNone(title),
@@ -298,6 +302,35 @@ func (s *AIService) estimateSizeInternal(ctx context.Context, imageURLs []string
 	case "high", "medium", "low":
 	default:
 		out.Confidence = "medium"
+	}
+	// objectBboxes の正規化: 座標を 0-1000 に収め、不正な範囲と
+	// 範囲外の imageIndex を捨てる。imageIndex は読み込みに成功した
+	// 画像の並び順に対するインデックス。
+	{
+		clamp1000 := func(v int) int {
+			if v < 0 {
+				return 0
+			}
+			if v > 1000 {
+				return 1000
+			}
+			return v
+		}
+		validBBoxes := make([]model.EstimateObjectBBox, 0, len(out.ObjectBBoxes))
+		for _, bb := range out.ObjectBBoxes {
+			if bb.ImageIndex < 0 || bb.ImageIndex >= loadedImages {
+				continue
+			}
+			bb.XMin = clamp1000(bb.XMin)
+			bb.YMin = clamp1000(bb.YMin)
+			bb.XMax = clamp1000(bb.XMax)
+			bb.YMax = clamp1000(bb.YMax)
+			if bb.XMax <= bb.XMin || bb.YMax <= bb.YMin {
+				continue
+			}
+			validBBoxes = append(validBBoxes, bb)
+		}
+		out.ObjectBBoxes = validBBoxes
 	}
 	if out.WidthMM < 0 {
 		out.WidthMM = 0

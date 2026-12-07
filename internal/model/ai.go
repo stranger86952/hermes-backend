@@ -107,4 +107,16 @@ type EstimateSizeResponse struct {
 	Reasoning            string  `json:"reasoning"`
 	SuggestedTitle       string  `json:"suggestedTitle"`
 	SuggestedDescription string  `json:"suggestedDescription"`
+	ObjectBBoxes         []EstimateObjectBBox `json:"objectBboxes"`
+}
+
+// EstimateObjectBBox は画像内の商品本体の範囲 (0-1000 正規化座標、
+// 左上が原点)。サイズ推定が「画像のどの部分」を測ったかを表し、
+// item_images.object_bbox へ保存されて推定UIの範囲表示に使われる。
+type EstimateObjectBBox struct {
+	ImageIndex int `json:"imageIndex"`
+	XMin       int `json:"xMin"`
+	YMin       int `json:"yMin"`
+	XMax       int `json:"xMax"`
+	YMax       int `json:"yMax"`
 }
