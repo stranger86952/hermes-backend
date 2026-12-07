@@ -69,6 +69,48 @@ func TestRankHybridVecOnlyRankCap(t *testing.T) {
 	}
 }
 
+// カテゴリ名だけが一致する商品は BM25 でヒットしない
+// （カテゴリ「バッグ・リュック」の財布が「リュック」に出ない）。
+func TestRankHybridCategoryLineIgnoredForBM25(t *testing.T) {
+	queryVec := []float32{1, 0}
+	candidates := []HybridCandidate{
+		{ID: "backpack", SearchText: "バックパック リュック 20L\nカテゴリ: バッグ・リュック", Embedding: []float32{0.1, 0.995}},
+		{ID: "wallet", SearchText: "長財布 本革 ブラック\nカテゴリ: バッグ・リュック", Embedding: []float32{0.1, 0.995}},
+	}
+	got := RankHybrid("リュック", queryVec, candidates)
+	ids := map[string]bool{}
+	for _, r := range got {
+		ids[r.ID] = true
+	}
+	if !ids["backpack"] {
+		t.Fatalf("expected backpack to be included, got %v", ids)
+	}
+	if ids["wallet"] {
+		t.Fatalf("expected wallet to be excluded, got %v", ids)
+	}
+}
+
+// バイグラムが1つだけ一致する弱いマッチは相対下限で落ちる
+// （「キーボード」に「USBケーブル」が混ざらない）。
+func TestRankHybridWeakBigramMatchFiltered(t *testing.T) {
+	queryVec := []float32{1, 0}
+	candidates := []HybridCandidate{
+		{ID: "keyboard", SearchText: "メカニカルキーボード 茶軸 テンキーレス", Embedding: []float32{0.1, 0.995}},
+		{ID: "cable", SearchText: "USBケーブル Type-C 1m", Embedding: []float32{0.1, 0.995}},
+	}
+	got := RankHybrid("キーボード", queryVec, candidates)
+	ids := map[string]bool{}
+	for _, r := range got {
+		ids[r.ID] = true
+	}
+	if !ids["keyboard"] {
+		t.Fatalf("expected keyboard to be included, got %v", ids)
+	}
+	if ids["cable"] {
+		t.Fatalf("expected cable to be excluded, got %v", ids)
+	}
+}
+
 // 全候補の類似度が低いナンセンスなクエリでは結果を返さない。
 func TestRankHybridAllLowSimilarityReturnsEmpty(t *testing.T) {
 	queryVec := []float32{1, 0}

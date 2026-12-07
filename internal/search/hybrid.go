@@ -21,6 +21,9 @@ const (
 	// ベクトルのみで採用する順位の上限。類似度が密集していても
 	// 上位数件だけに絞るための条件。
 	vecOnlyMaxRank = 10
+	// BM25 ヒットの相対下限: 最上位スコアのこの割合未満の弱いマッチは
+	// ヒットとして扱わない（バイグラムの偶然の一致を落とす）。
+	bm25RelFloor = 0.4
 )
 
 type HybridCandidate struct {
@@ -130,6 +133,22 @@ func CosineSimilarity(a, b []float32) (float64, bool) {
 	return dot / (math.Sqrt(normA) * math.Sqrt(normB)), true
 }
 
+// bm25Text は BM25 用に検索テキストから「カテゴリ:」行を取り除く。
+// カテゴリ名は同カテゴリの全商品に共通するため、語彙マッチのノイズになる
+// （例: カテゴリ「バッグ・リュック」の財布が「リュック」でヒットする）。
+// 埋め込みに使う SearchText 自体は変更しない。
+func bm25Text(searchText string) string {
+	lines := strings.Split(searchText, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.HasPrefix(line, "カテゴリ:") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
 // RankHybrid は候補群に対して BM25 とコサイン類似度を算出し、RRF で統合ソートして返す。
 // queryVec が nil の場合は BM25 単体ランキングへ安全にフォールバックする。
 func RankHybrid(query string, queryVec []float32, candidates []HybridCandidate) []RankedResult {
@@ -152,7 +171,7 @@ func RankHybrid(query string, queryVec []float32, candidates []HybridCandidate) 
 			qSet[qt] = struct{}{}
 		}
 		for i, c := range candidates {
-			toks := Tokenize(c.SearchText)
+			toks := Tokenize(bm25Text(c.SearchText))
 			docLens[i] = len(toks)
 			totalLen += len(toks)
 			tf := make(map[string]int)
@@ -195,6 +214,28 @@ func RankHybrid(query string, queryVec []float32, candidates []HybridCandidate) 
 			bm25Scores[i] = score
 			bm25Indices = append(bm25Indices, i)
 		}
+	}
+
+	// BM25 の相対下限: 最上位スコアの一定割合に満たない弱いマッチは
+	// ヒットとして扱わない。スコアも 0 に戻し、ベクトル側の
+	// 「BM25 の裏付けあり」判定にも使わせない。
+	if len(bm25Indices) > 0 {
+		topBM25 := 0.0
+		for _, idx := range bm25Indices {
+			if bm25Scores[idx] > topBM25 {
+				topBM25 = bm25Scores[idx]
+			}
+		}
+		floor := bm25RelFloor * topBM25
+		kept := bm25Indices[:0]
+		for _, idx := range bm25Indices {
+			if bm25Scores[idx] >= floor {
+				kept = append(kept, idx)
+			} else {
+				bm25Scores[idx] = 0
+			}
+		}
+		bm25Indices = kept
 	}
 
 	sort.Slice(bm25Indices, func(a, b int) bool {
