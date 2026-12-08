@@ -119,6 +119,10 @@ type LikeResponse struct {
 	IsLiked   bool   `json:"isLiked"`
 }
 
+type LikeListResponse struct {
+	Items []ItemSummary `json:"items"`
+}
+
 type WishlistEntry struct {
 	ID          string      `json:"id"`
 	ItemID      string      `json:"itemId"`

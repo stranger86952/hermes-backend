@@ -117,6 +117,14 @@ func (s *EngagementService) UnlikeItem(ctx context.Context, userID, itemID strin
 // ウィッシュリスト
 // ==========================================
 
+func (s *EngagementService) ListLikes(ctx context.Context, userID string) (*model.LikeListResponse, error) {
+	items, err := s.repo.ListLikes(ctx, userID, time.Now().UTC())
+	if err != nil {
+		return nil, model.WrapInternalError(err)
+	}
+	return &model.LikeListResponse{Items: items}, nil
+}
+
 func (s *EngagementService) ListWishlists(ctx context.Context, userID string) (*model.WishlistListResponse, error) {
 	items, err := s.repo.ListWishlists(ctx, userID, time.Now().UTC())
 	if err != nil {

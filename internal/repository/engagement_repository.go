@@ -278,6 +278,177 @@ func (r *EngagementRepository) UnlikeItem(ctx context.Context, userID, itemID st
 // ウィッシュリスト
 // ==========================================
 
+
+func (r *EngagementRepository) ListLikes(ctx context.Context, userID string, now time.Time) ([]model.ItemSummary, error) {
+	now = now.UTC()
+	args := []any{now, now, userID, userID, userID}
+
+	query := `
+		SELECT
+			i.id,
+			i.seller_id,
+			i.category_id,
+			c.name,
+			i.title,
+			i.item_condition,
+			(
+				SELECT ii.image_url
+				FROM item_images ii
+				WHERE ii.item_id = i.id
+				ORDER BY ii.display_order ASC, ii.id ASC
+				LIMIT 1
+			) AS thumbnail_url,
+			i.base_price,
+			i.sale_price,
+			i.sale_starts_at,
+			i.sale_ends_at,
+			CASE
+				WHEN i.sale_price IS NOT NULL
+				 AND i.sale_price > 0
+				 AND i.sale_price < i.base_price
+				 AND (i.sale_starts_at IS NULL OR i.sale_starts_at <= ?)
+				 AND (i.sale_ends_at IS NULL OR i.sale_ends_at >= ?)
+				THEN i.sale_price
+				ELSE i.base_price
+			END AS effective_price,
+			i.visibility,
+			i.sale_status,
+			i.width_mm,
+			i.depth_mm,
+			i.height_mm,
+			i.weight_g,
+			i.size_label,
+			i.size_source,
+			i.like_count,
+			EXISTS(SELECT 1 FROM likes l2 WHERE l2.user_id = ? AND l2.item_id = i.id) AS is_liked,
+			EXISTS(SELECT 1 FROM wishlists w2 WHERE w2.user_id = ? AND w2.item_id = i.id) AS is_wishlisted,
+			u.display_name,
+			u.avatar_url,
+			u.rating_avg,
+			i.created_at,
+			i.updated_at
+		FROM likes l
+		INNER JOIN items i ON i.id = l.item_id
+		INNER JOIN categories c ON c.id = i.category_id
+		INNER JOIN users u ON u.id = i.seller_id
+		WHERE l.user_id = ? AND i.visibility != 'deleted'
+		ORDER BY l.created_at DESC, l.item_id DESC
+	`
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query likes: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]model.ItemSummary, 0)
+	for rows.Next() {
+		var (
+			item            model.ItemSummary
+			thumbnailURL    sql.NullString
+			salePrice       sql.NullInt64
+			saleStartsAt    sql.NullTime
+			saleEndsAt      sql.NullTime
+			widthMM         sql.NullString
+			depthMM         sql.NullString
+			heightMM        sql.NullString
+			weightG         sql.NullInt64
+			sizeLabel       sql.NullString
+			sellerAvatarURL sql.NullString
+			sellerRatingRaw []byte
+			createdAt       time.Time
+			updatedAt       time.Time
+		)
+		if err := rows.Scan(
+			&item.ID,
+			&item.SellerID,
+			&item.CategoryID,
+			&item.CategoryName,
+			&item.Title,
+			&item.ItemCondition,
+			&thumbnailURL,
+			&item.BasePrice,
+			&salePrice,
+			&saleStartsAt,
+			&saleEndsAt,
+			&item.EffectivePrice,
+			&item.Visibility,
+			&item.SaleStatus,
+			&widthMM,
+			&depthMM,
+			&heightMM,
+			&weightG,
+			&sizeLabel,
+			&item.SizeSource,
+			&item.LikeCount,
+			&item.IsLiked,
+			&item.IsWishlisted,
+			&item.Seller.DisplayName,
+			&sellerAvatarURL,
+			&sellerRatingRaw,
+			&createdAt,
+			&updatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan liked item: %w", err)
+		}
+
+		sellerRating, err := parseDecimalBytes(sellerRatingRaw)
+		if err != nil {
+			return nil, fmt.Errorf("parse seller rating_avg: %w", err)
+		}
+		wPtr, err := nullDecimalStringToFloatPtr(widthMM)
+		if err != nil {
+			return nil, fmt.Errorf("parse width_mm: %w", err)
+		}
+		dPtr, err := nullDecimalStringToFloatPtr(depthMM)
+		if err != nil {
+			return nil, fmt.Errorf("parse depth_mm: %w", err)
+		}
+		hPtr, err := nullDecimalStringToFloatPtr(heightMM)
+		if err != nil {
+			return nil, fmt.Errorf("parse height_mm: %w", err)
+		}
+
+		item.ThumbnailURL = nullStringToPtr(thumbnailURL)
+		item.SalePrice = nullInt64ToIntPtr(salePrice)
+		item.SaleStartsAt = nullTimeToRFC3339Ptr(saleStartsAt)
+		item.SaleEndsAt = nullTimeToRFC3339Ptr(saleEndsAt)
+		effPrice, isOnSale := model.ComputeEffectivePrice(
+			item.BasePrice,
+			item.SalePrice,
+			nullTimeToPtr(saleStartsAt),
+			nullTimeToPtr(saleEndsAt),
+			now,
+		)
+		item.EffectivePrice = effPrice
+		item.IsOnSale = isOnSale
+		item.WidthMM = wPtr
+		item.DepthMM = dPtr
+		item.HeightMM = hPtr
+		item.WeightG = nullInt64ToIntPtr(weightG)
+		item.SizeLabel = nullStringToPtr(sizeLabel)
+		item.Size = model.ItemSizeSummary{
+			WidthMM:    item.WidthMM,
+			DepthMM:    item.DepthMM,
+			HeightMM:   item.HeightMM,
+			WeightG:    item.WeightG,
+			SizeLabel:  item.SizeLabel,
+			SizeSource: item.SizeSource,
+		}
+		item.Seller.ID = item.SellerID
+		item.Seller.AvatarURL = nullStringToPtr(sellerAvatarURL)
+		item.Seller.RatingAvg = sellerRating
+		item.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+		item.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate likes: %w", err)
+	}
+	return items, nil
+}
+
 func (r *EngagementRepository) ListWishlists(ctx context.Context, userID string, now time.Time) ([]model.WishlistEntry, error) {
 	return r.queryWishlists(ctx, userID, "", now.UTC())
 }
@@ -325,7 +496,7 @@ func (r *EngagementRepository) DeleteWishlist(ctx context.Context, userID, itemI
 }
 
 func (r *EngagementRepository) queryWishlists(ctx context.Context, userID, filterItemID string, now time.Time) ([]model.WishlistEntry, error) {
-	args := []any{now, now, userID}
+	args := []any{now, now, userID, userID}
 	extraWhere := ""
 	if filterItemID != "" {
 		extraWhere = " AND w.item_id = ?"
@@ -374,6 +545,8 @@ func (r *EngagementRepository) queryWishlists(ctx context.Context, userID, filte
 			i.size_label,
 			i.size_source,
 			i.like_count,
+			EXISTS(SELECT 1 FROM likes fl WHERE fl.user_id = ? AND fl.item_id = i.id) AS is_liked,
+			1 AS is_wishlisted,
 			u.display_name,
 			u.avatar_url,
 			u.rating_avg,
@@ -441,6 +614,8 @@ func (r *EngagementRepository) queryWishlists(ctx context.Context, userID, filte
 			&sizeLabel,
 			&e.Item.SizeSource,
 			&e.Item.LikeCount,
+			&e.Item.IsLiked,
+			&e.Item.IsWishlisted,
 			&e.Item.Seller.DisplayName,
 			&sellerAvatarURL,
 			&sellerRatingRaw,

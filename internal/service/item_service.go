@@ -177,6 +177,7 @@ func (s *ItemService) List(ctx context.Context, in ListItemsInput) (*model.ItemL
 		SaleStatus:      saleStatus,
 		SellerID:        targetSellerID,
 		ExcludeSellerID: strings.TrimSpace(in.ExcludeSellerID),
+		CurrentUserID:   in.CurrentUserID,
 		IncludePrivate:  includePrivate,
 		Sort:            sortBy,
 		Limit:           limit,

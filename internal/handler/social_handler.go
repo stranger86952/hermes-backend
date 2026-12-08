@@ -104,6 +104,21 @@ func (h *SocialHandler) UnlikeItem(w http.ResponseWriter, r *http.Request) {
 // ウィッシュリスト
 // ==========================================
 
+func (h *SocialHandler) ListLikes(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "認証が必要です。", nil)
+		return
+	}
+
+	res, err := h.engagementService.ListLikes(r.Context(), userID)
+	if err != nil {
+		middleware.WriteAppError(w, err)
+		return
+	}
+	middleware.WriteJSON(w, http.StatusOK, res)
+}
+
 func (h *SocialHandler) ListWishlists(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.UserIDFromContext(r.Context())
 	if !ok {

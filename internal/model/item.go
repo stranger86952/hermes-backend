@@ -67,6 +67,8 @@ type ItemSummary struct {
 	SizeSource     string            `json:"sizeSource"`
 	Size           ItemSizeSummary   `json:"size"`
 	LikeCount      uint32            `json:"likeCount"`
+	IsLiked        bool              `json:"isLiked"`
+	IsWishlisted   bool              `json:"isWishlisted"`
 	Seller         ItemSellerSummary `json:"seller"`
 	CreatedAt      string            `json:"createdAt"`
 	UpdatedAt      string            `json:"updatedAt"`

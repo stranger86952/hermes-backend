@@ -46,6 +46,7 @@ type ListItemsFilter struct {
 	SaleStatus      string
 	SellerID        string
 	ExcludeSellerID string
+	CurrentUserID   string
 	IncludePrivate  bool
 	Sort            string
 	Limit           int
@@ -140,7 +141,8 @@ func (r *ItemRepository) List(ctx context.Context, f ListItemsFilter) ([]ListIte
 	}
 
 	// effective_price 算出用パラメータ
-	args = append(args, now, now)
+	// (外側 SELECT の is_liked / is_wishlisted 用に viewer を先に積む)
+	args = append(args, f.CurrentUserID, f.CurrentUserID, now, now)
 
 	innerWhere := buildItemInnerWhere(f, &args, true)
 
@@ -214,6 +216,8 @@ func (r *ItemRepository) List(ctx context.Context, f ListItemsFilter) ([]ListIte
 			t.size_label,
 			t.size_source,
 			t.like_count,
+			EXISTS(SELECT 1 FROM likes fl WHERE fl.user_id = ? AND fl.item_id = t.id) AS is_liked,
+			EXISTS(SELECT 1 FROM wishlists fw WHERE fw.user_id = ? AND fw.item_id = t.id) AS is_wishlisted,
 			t.seller_display_name,
 			t.seller_avatar_url,
 			t.seller_rating_avg,
@@ -315,7 +319,7 @@ func (r *ItemRepository) ListHybridCandidates(ctx context.Context, f ListItemsFi
 		args = append(args, *f.CategoryID)
 	}
 
-	args = append(args, now, now)
+	args = append(args, f.CurrentUserID, f.CurrentUserID, now, now)
 	innerWhere := buildItemInnerWhere(f, &args, false)
 
 	outerWhere := make([]string, 0, 2)
@@ -356,6 +360,8 @@ func (r *ItemRepository) ListHybridCandidates(ctx context.Context, f ListItemsFi
 			t.size_label,
 			t.size_source,
 			t.like_count,
+			EXISTS(SELECT 1 FROM likes fl WHERE fl.user_id = ? AND fl.item_id = t.id) AS is_liked,
+			EXISTS(SELECT 1 FROM wishlists fw WHERE fw.user_id = ? AND fw.item_id = t.id) AS is_wishlisted,
 			t.seller_display_name,
 			t.seller_avatar_url,
 			t.seller_rating_avg,
@@ -471,6 +477,8 @@ func (r *ItemRepository) ListHybridCandidates(ctx context.Context, f ListItemsFi
 			&sizeLabel,
 			&item.SizeSource,
 			&item.LikeCount,
+			&item.IsLiked,
+			&item.IsWishlisted,
 			&item.Seller.DisplayName,
 			&sellerAvatarURL,
 			&sellerRatingRaw,
@@ -655,6 +663,8 @@ func scanListItemSummary(rows *sql.Rows, now time.Time) (ListItemsRow, error) {
 		&sizeLabel,
 		&item.SizeSource,
 		&item.LikeCount,
+		&item.IsLiked,
+		&item.IsWishlisted,
 		&item.Seller.DisplayName,
 		&sellerAvatarURL,
 		&sellerRatingRaw,

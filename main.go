@@ -211,6 +211,7 @@ func main() {
 			r.Post("/items/{itemId}/like", socialHandler.LikeItem)
 			r.Delete("/items/{itemId}/like", socialHandler.UnlikeItem)
 
+			r.Get("/likes", socialHandler.ListLikes)
 			r.Get("/wishlists", socialHandler.ListWishlists)
 			r.Post("/wishlists", socialHandler.UpsertWishlist)
 			r.Delete("/wishlists/{itemId}", socialHandler.DeleteWishlist)
