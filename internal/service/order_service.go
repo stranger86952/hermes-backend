@@ -59,9 +59,6 @@ func (s *OrderService) Preview(ctx context.Context, buyerID string, req model.Or
 	}
 
 	pointsToUse := req.PointsToUse
-	if pointsToUse == nil {
-		pointsToUse = req.UsePoints
-	}
 	if pointsToUse != nil && *pointsToUse < 0 {
 		fieldErrors["pointsToUse"] = "pointsToUseは0以上の整数で指定してください。"
 	}

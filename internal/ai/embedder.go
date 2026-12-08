@@ -36,8 +36,6 @@ type BatchEmbedDocumentInput struct {
 
 // Embedder は gemini-embedding-001 (768次元・L2正規化済み) の抽象インターフェース。
 type Embedder interface {
-	// Embed は既存呼び出し互換用（RETRIEVAL_DOCUMENT として扱う）。
-	Embed(ctx context.Context, text string) ([]float32, string, error)
 	// EmbedDocument は商品登録・更新時（RETRIEVAL_DOCUMENT + title）の埋め込みを生成する。
 	EmbedDocument(ctx context.Context, title, text string) ([]float32, string, error)
 	// EmbedQuery は検索クエリ時（RETRIEVAL_QUERY、タイムアウト 4 秒）の埋め込みを生成する。
@@ -90,9 +88,6 @@ type noopEmbedder struct{}
 
 func (n *noopEmbedder) Enabled() bool     { return false }
 func (n *noopEmbedder) ModelName() string { return EmbeddingModelName }
-func (n *noopEmbedder) Embed(_ context.Context, _ string) ([]float32, string, error) {
-	return nil, "", ErrEmbedderUnavailable
-}
 func (n *noopEmbedder) EmbedDocument(_ context.Context, _, _ string) ([]float32, string, error) {
 	return nil, "", ErrEmbedderUnavailable
 }
@@ -112,10 +107,6 @@ type geminiEmbedder struct {
 
 func (e *geminiEmbedder) Enabled() bool     { return e.apiKey != "" }
 func (e *geminiEmbedder) ModelName() string { return e.model }
-
-func (e *geminiEmbedder) Embed(ctx context.Context, text string) ([]float32, string, error) {
-	return e.EmbedDocument(ctx, "", text)
-}
 
 func (e *geminiEmbedder) EmbedDocument(ctx context.Context, title, text string) ([]float32, string, error) {
 	return e.embedSingle(ctx, e.batchClient, text, TaskTypeRetrievalDocument, title)

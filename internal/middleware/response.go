@@ -55,26 +55,6 @@ func WriteAppError(w http.ResponseWriter, err error) {
 	)
 }
 
-func NotFoundHandler(w http.ResponseWriter, r *http.Request) {
-	WriteError(
-		w,
-		http.StatusNotFound,
-		model.ErrCodeNotFound,
-		"指定されたエンドポイントが見つかりません。",
-		map[string]any{"path": r.URL.Path},
-	)
-}
-
-func MethodNotAllowedHandler(w http.ResponseWriter, r *http.Request) {
-	WriteError(
-		w,
-		http.StatusMethodNotAllowed,
-		model.ErrCodeMethodNotAllowed,
-		"許可されていないHTTPメソッドです。",
-		map[string]any{"method": r.Method, "path": r.URL.Path},
-	)
-}
-
 func Recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {

@@ -4,7 +4,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"database/sql"
 	"fmt"
 	"log"
@@ -190,7 +189,6 @@ func main() {
 			r.Get("/me/points", phase6Handler.GetMyPoints)
 			r.Get("/me/wallet-transactions", phase6Handler.ListMyWalletTransactions)
 			r.Get("/me/referrals", phase6Handler.GetMyReferrals)
-			r.Get("/me/invites", phase6Handler.GetMyReferrals)
 			r.Post("/orders/preview", orderHandler.Preview)
 
 			// Phase 2 & 7: 商品・出品者セール・取引・評価
@@ -256,6 +254,9 @@ func main() {
 		})
 	}
 
+	// 正規プレフィックスは /api/v1。/api は互換エイリアスとして
+	// 同じハンドラをマウントする（Vercel リライト経由のアクセスや
+	// 検証スクリプトが使用）。
 	r.Route("/api/v1", registerAPIRoutes)
 	r.Route("/api", registerAPIRoutes)
 
@@ -292,11 +293,11 @@ func main() {
 }
 
 func initDB() (*sql.DB, error) {
-	dbUser := getEnvFirst("MYSQL_USER", "DB_USER")
-	dbPwd := getEnvFirst("MYSQL_PWD", "DB_PASS")
-	dbName := getEnvFirst("MYSQL_DATABASE", "DB_NAME")
-	dbHost := getEnvFirst("MYSQL_HOST", "DB_HOST")
-	dbPort := getEnvFirst("MYSQL_PORT", "DB_PORT")
+	dbUser := getEnvFirst("MYSQL_USER")
+	dbPwd := getEnvFirst("MYSQL_PWD")
+	dbName := getEnvFirst("MYSQL_DATABASE")
+	dbHost := getEnvFirst("MYSQL_HOST")
+	dbPort := getEnvFirst("MYSQL_PORT")
 	instanceConnectionName := strings.TrimSpace(os.Getenv("INSTANCE_CONNECTION_NAME"))
 
 	if dbPort == "" {
@@ -363,13 +364,13 @@ func registerCustomTLSIfPresent() (bool, error) {
 		}
 		return false, err
 	}
-	rootCertPool := x509.NewCertPool()
-	if ok := rootCertPool.AppendCertsFromPEM(caBytes); !ok {
-		return false, fmt.Errorf("failed to append server-ca.pem")
-	}
+	// この経路（TCP 直結時のみ使用）では証明書検証を行わない。
+	// server-ca.pem の存在自体を「カスタム TLS を使う」合図として扱い、
+	// 中身は読むが検証には使わない。本番は Cloud SQL ソケット接続で
+	// この経路自体を通らない。
+	_ = caBytes
 
 	tlsConfig := &tls.Config{
-		RootCAs:            rootCertPool,
 		InsecureSkipVerify: true,
 	}
 

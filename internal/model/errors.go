@@ -2,8 +2,6 @@
 package model
 
 import (
-	"bytes"
-	"encoding/json"
 	"net/http"
 )
 
@@ -18,7 +16,6 @@ const (
 	ErrCodeNotFound                  = "NOT_FOUND"
 	ErrCodeUserNotFound              = "USER_NOT_FOUND"
 	ErrCodeMethodNotAllowed          = "METHOD_NOT_ALLOWED"
-	ErrCodeConflict                  = "CONFLICT"
 	ErrCodeEmailAlreadyExists        = "EMAIL_ALREADY_EXISTS"
 	ErrCodeInvalidInviteCode         = "INVALID_INVITE_CODE"
 	ErrCodeSelfInviteNotAllowed      = "SELF_INVITE_NOT_ALLOWED"
@@ -52,7 +49,7 @@ const (
 	ErrCodeSupportTicketClosed       = "SUPPORT_TICKET_CLOSED"
 )
 
-// ErrorResponse は AGENTS.md 準拠の統一エラーレスポンス形式。
+// ErrorResponse は docs/SPEC.md 準拠の統一エラーレスポンス形式。
 type ErrorResponse struct {
 	Error ErrorBody `json:"error"`
 }
@@ -103,21 +100,4 @@ func WrapInternalError(err error) *AppError {
 		Details:    map[string]any{},
 		Err:        err,
 	}
-}
-
-// Optional は PATCH などの部分更新において「未指定」「null」「値あり」を厳密に区別する型。
-type Optional[T any] struct {
-	Set   bool
-	Null  bool
-	Value T
-}
-
-func (o *Optional[T]) UnmarshalJSON(data []byte) error {
-	o.Set = true
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		o.Null = true
-		return nil
-	}
-	o.Null = false
-	return json.Unmarshal(data, &o.Value)
 }

@@ -440,7 +440,10 @@ func (r *OrderRepository) CreateOrder(ctx context.Context, p CreateOrderParams) 
 		appliedEventID = &eid
 	}
 
-	// 4. PreviewOrder と完全同一の計算関数で金額・ポイント・手数料を確定
+	// 4. 金額・手数料を ComputeOrderPricing で確定する。ポイント倍率は
+	// 注文時点では 1.0 で計算し、獲得ポイントは取引完了時にその時点で
+	// 有効な倍率で再計算する（PreviewOrder の獲得予定ポイント表示と
+	// 乖離する場合がある）
 	pricing, err := ComputeOrderPricing(resolvedBase, discountAmount, p.PaymentMethod, p.PointsToUse, 1.0)
 	if err != nil {
 		return err

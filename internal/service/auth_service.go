@@ -3,10 +3,8 @@ package service
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
-	"math/big"
 	"net/http"
 	"net/mail"
 	"strings"
@@ -25,7 +23,6 @@ const (
 	initialWalletPoints   = 0
 	defaultUserRole       = "user"
 	inviteCodeLength      = 10
-	inviteCodeAlphabet    = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 	maxInviteCodeAttempts = 5
 )
 
@@ -75,7 +72,7 @@ func (s *AuthService) Signup(ctx context.Context, req model.SignupRequest) (*mod
 
 	var createErr error
 	for range maxInviteCodeAttempts {
-		generatedInviteCode, genErr := generateInviteCode(inviteCodeLength)
+		generatedInviteCode, genErr := repository.GenerateInviteCode(inviteCodeLength)
 		if genErr != nil {
 			return nil, model.WrapInternalError(genErr)
 		}
@@ -212,15 +209,3 @@ func isValidEmail(email string) bool {
 	return len(parts) == 2 && parts[0] != "" && strings.Contains(parts[1], ".")
 }
 
-func generateInviteCode(length int) (string, error) {
-	max := big.NewInt(int64(len(inviteCodeAlphabet)))
-	b := make([]byte, length)
-	for i := range length {
-		n, err := rand.Int(rand.Reader, max)
-		if err != nil {
-			return "", fmt.Errorf("generate random invite code: %w", err)
-		}
-		b[i] = inviteCodeAlphabet[n.Int64()]
-	}
-	return string(b), nil
-}

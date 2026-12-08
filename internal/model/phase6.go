@@ -96,7 +96,6 @@ type OrderPreviewRequest struct {
 	ItemID              string  `json:"itemId"`
 	PaymentMethod       string  `json:"paymentMethod"`
 	PointsToUse         *int    `json:"pointsToUse"`
-	UsePoints           *int    `json:"usePoints"`
 	NegotiationThreadID *string `json:"negotiationThreadId"`
 	EventID             *string `json:"eventId"`
 }

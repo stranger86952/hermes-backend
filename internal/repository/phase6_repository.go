@@ -206,7 +206,7 @@ func (r *Phase6Repository) GetOrGenerateReferralSummary(ctx context.Context, use
 
 	if strings.TrimSpace(inviteCode) == "" {
 		for range 5 {
-			candidate, genErr := generateSecureReferralCode(referralCodeLength)
+			candidate, genErr := GenerateInviteCode(referralCodeLength)
 			if genErr != nil {
 				return nil, genErr
 			}
@@ -308,7 +308,8 @@ func (r *Phase6Repository) GetOrGenerateReferralSummary(ctx context.Context, use
 	}, nil
 }
 
-func generateSecureReferralCode(length int) (string, error) {
+// GenerateInviteCode は招待コードを生成する（登録時と紹介取得時の共通実装）。
+func GenerateInviteCode(length int) (string, error) {
 	max := big.NewInt(int64(len(referralCodeAlphabet)))
 	b := make([]byte, length)
 	for i := range length {
@@ -583,6 +584,10 @@ func computeEarnedRewardPoints(afterDiscountPrice int, multiplier float64) (base
 	return basePoints, totalPoints
 }
 
+// extractPointMultiplier はイベントからポイント倍率を導出する。
+// 優先順位: 導出済み PointMultiplier → conditions の pointMultiplier
+// → bonus_points。bonus_points のフォールバックは、倍率を conditions
+// で持たなかった旧形式イベント用の互換であり、新規イベントでは使わない。
 func extractPointMultiplier(ev *model.Event) float64 {
 	if ev == nil || ev.EventType != "point_multiplier" {
 		return 1.0

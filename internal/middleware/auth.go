@@ -195,10 +195,3 @@ func UserIDFromContext(ctx context.Context) (string, bool) {
 	return v, true
 }
 
-func UserRoleFromContext(ctx context.Context) (string, bool) {
-	v, ok := ctx.Value(contextKeyUserRole).(string)
-	if !ok || strings.TrimSpace(v) == "" {
-		return "", false
-	}
-	return v, true
-}
