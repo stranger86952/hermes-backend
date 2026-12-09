@@ -217,6 +217,7 @@ func run() error {
 
 			// コメント・いいね・ウィッシュリスト・交渉・通知
 			r.Post("/items/{itemId}/comments", socialHandler.CreateComment)
+			r.Delete("/items/{itemId}/comments/{commentId}", socialHandler.DeleteComment)
 			r.Post("/items/{itemId}/like", socialHandler.LikeItem)
 			r.Delete("/items/{itemId}/like", socialHandler.UnlikeItem)
 
@@ -239,6 +240,7 @@ func run() error {
 			r.Patch("/ai/settings", aiHandler.UpdateSettings)
 			r.Get("/ai/sessions", aiHandler.ListSessions)
 			r.Get("/ai/sessions/{sessionId}/messages", aiHandler.ListSessionMessages)
+			r.Delete("/ai/sessions/{sessionId}/messages/{messageId}", aiHandler.DeleteMessage)
 			r.Delete("/ai/sessions/{sessionId}", aiHandler.DeleteSession)
 			r.Post("/ai/estimate-size", aiHandler.EstimateSize)
 			r.Post("/ai/chat", aiHandler.Chat)

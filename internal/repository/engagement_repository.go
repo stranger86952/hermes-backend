@@ -103,6 +103,43 @@ func (r *EngagementRepository) ListCommentsByItemID(ctx context.Context, itemID 
 	return items, nil
 }
 
+var (
+	ErrCommentNotFound  = errors.New("item comment not found")
+	ErrCommentForbidden = errors.New("item comment forbidden")
+)
+
+func (r *EngagementRepository) DeleteComment(ctx context.Context, itemID, commentID, userID string) error {
+	var (
+		authorID  string
+		isDeleted bool
+	)
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT user_id, is_deleted FROM item_comments WHERE id = ? AND item_id = ?`,
+		commentID, itemID,
+	).Scan(&authorID, &isDeleted)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrCommentNotFound
+		}
+		return fmt.Errorf("query item_comment for delete: %w", err)
+	}
+	if authorID != userID {
+		return ErrCommentForbidden
+	}
+	if isDeleted {
+		return ErrCommentNotFound
+	}
+	if _, err := r.db.ExecContext(
+		ctx,
+		`UPDATE item_comments SET is_deleted = 1 WHERE id = ?`,
+		commentID,
+	); err != nil {
+		return fmt.Errorf("soft delete item_comment: %w", err)
+	}
+	return nil
+}
+
 func (r *EngagementRepository) CreateComment(ctx context.Context, itemID, userID, body string) (*model.ItemComment, string, string, error) {
 	var (
 		sellerID   string

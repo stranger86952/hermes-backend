@@ -186,6 +186,25 @@ func (s *AIService) DeleteSession(ctx context.Context, sessionID, userID string)
 	return nil
 }
 
+func (s *AIService) DeleteMessage(ctx context.Context, sessionID, messageID, userID string) error {
+	if strings.TrimSpace(sessionID) == "" || strings.TrimSpace(messageID) == "" {
+		return model.NewAppError(http.StatusNotFound, model.ErrCodeAIMessageNotFound, "メッセージが見つかりません。", nil)
+	}
+	if _, err := s.aiRepo.FindSessionByID(ctx, sessionID, userID); err != nil {
+		if errors.Is(err, repository.ErrAISessionNotFound) {
+			return model.NewAppError(http.StatusNotFound, model.ErrCodeAISessionNotFound, "AIチャットセッションが見つかりません。", nil)
+		}
+		return model.WrapInternalError(err)
+	}
+	if err := s.aiRepo.DeleteMessage(ctx, sessionID, messageID); err != nil {
+		if errors.Is(err, repository.ErrAIMessageNotFound) {
+			return model.NewAppError(http.StatusNotFound, model.ErrCodeAIMessageNotFound, "メッセージが見つかりません。", nil)
+		}
+		return model.WrapInternalError(err)
+	}
+	return nil
+}
+
 func (s *AIService) ListSessionMessages(ctx context.Context, sessionID, userID string) (*model.AIMessageListResponse, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeAISessionNotFound, "AIチャットセッションが見つかりません。", nil)

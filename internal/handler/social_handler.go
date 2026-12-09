@@ -64,6 +64,22 @@ func (h *SocialHandler) CreateComment(w http.ResponseWriter, r *http.Request) {
 	middleware.WriteJSON(w, http.StatusCreated, comment)
 }
 
+func (h *SocialHandler) DeleteComment(w http.ResponseWriter, r *http.Request) {
+	userID, ok := middleware.UserIDFromContext(r.Context())
+	if !ok {
+		middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "認証が必要です。", nil)
+		return
+	}
+
+	itemID := chi.URLParam(r, "itemId")
+	commentID := chi.URLParam(r, "commentId")
+	if err := h.engagementService.DeleteComment(r.Context(), itemID, commentID, userID); err != nil {
+		middleware.WriteAppError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // ==========================================
 // いいね
 // ==========================================

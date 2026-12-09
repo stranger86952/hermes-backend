@@ -81,6 +81,23 @@ func (s *EngagementService) CreateComment(ctx context.Context, itemID, userID st
 	return comment, nil
 }
 
+func (s *EngagementService) DeleteComment(ctx context.Context, itemID, commentID, userID string) error {
+	if strings.TrimSpace(itemID) == "" || strings.TrimSpace(commentID) == "" {
+		return model.NewAppError(http.StatusNotFound, model.ErrCodeCommentNotFound, "コメントが見つかりません。", nil)
+	}
+	if err := s.repo.DeleteComment(ctx, itemID, commentID, userID); err != nil {
+		switch {
+		case errors.Is(err, repository.ErrCommentNotFound):
+			return model.NewAppError(http.StatusNotFound, model.ErrCodeCommentNotFound, "コメントが見つかりません。", nil)
+		case errors.Is(err, repository.ErrCommentForbidden):
+			return model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "自分のコメントのみ削除できます。", nil)
+		default:
+			return model.WrapInternalError(err)
+		}
+	}
+	return nil
+}
+
 // ==========================================
 // いいね
 // ==========================================

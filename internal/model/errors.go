@@ -43,6 +43,8 @@ const (
 	ErrCodeEventNotFound             = "EVENT_NOT_FOUND"
 	ErrCodeEventNotApplicable        = "EVENT_NOT_APPLICABLE"
 	ErrCodeAISessionNotFound         = "AI_SESSION_NOT_FOUND"
+	ErrCodeAIMessageNotFound         = "AI_MESSAGE_NOT_FOUND"
+	ErrCodeCommentNotFound           = "COMMENT_NOT_FOUND"
 	ErrCodeAIUnavailable             = "AI_UNAVAILABLE"
 	ErrCodeAIUpstreamError           = "AI_UPSTREAM_ERROR"
 	ErrCodeAgentTaskNotFound         = "AGENT_TASK_NOT_FOUND"

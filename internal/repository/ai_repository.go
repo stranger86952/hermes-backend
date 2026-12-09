@@ -15,6 +15,7 @@ import (
 
 var (
 	ErrAISessionNotFound  = errors.New("ai session not found")
+	ErrAIMessageNotFound  = errors.New("ai message not found")
 	ErrAISessionForbidden = errors.New("ai session forbidden")
 )
 
@@ -263,6 +264,25 @@ func (r *AIRepository) DeleteSession(ctx context.Context, sessionID, userID stri
 	}
 	if affected == 0 {
 		return ErrAISessionNotFound
+	}
+	return nil
+}
+
+func (r *AIRepository) DeleteMessage(ctx context.Context, sessionID, messageID string) error {
+	res, err := r.db.ExecContext(
+		ctx,
+		`DELETE FROM ai_messages WHERE id = ? AND session_id = ?`,
+		messageID, sessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete ai_message: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("delete ai_message rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrAIMessageNotFound
 	}
 	return nil
 }
