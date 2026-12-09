@@ -137,7 +137,7 @@ func (s *EngagementService) UpsertWishlist(ctx context.Context, userID string, r
 	return s.UpsertWishlistWithSource(ctx, userID, req.ItemID, "user", nil, req.Note)
 }
 
-// UpsertWishlistWithSource は将来 Phase 4/5 の AI・エージェントからも再利用できるウィッシュリスト登録メソッド。
+// UpsertWishlistWithSource はAI・エージェントからも再利用できるウィッシュリスト登録メソッド。
 func (s *EngagementService) UpsertWishlistWithSource(
 	ctx context.Context,
 	userID, itemID, addedBy string,

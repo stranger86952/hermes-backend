@@ -35,7 +35,7 @@ func NewNotificationService(repo *repository.NotificationRepository) *Notificati
 	return &NotificationService{repo: repo}
 }
 
-// Create は任意のイベント（コメント・交渉・取引・Phase 5 エージェント等）から1行で通知を挿入する共通メソッド。
+// Create は任意のイベント（コメント・交渉・取引・エージェント等）から1行で通知を挿入する共通メソッド。
 func (s *NotificationService) Create(ctx context.Context, in CreateNotificationInput) error {
 	if strings.TrimSpace(in.UserID) == "" || strings.TrimSpace(in.Title) == "" {
 		return nil

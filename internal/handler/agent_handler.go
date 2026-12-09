@@ -131,7 +131,7 @@ func (h *AgentHandler) RunTask(w http.ResponseWriter, r *http.Request) {
 func (h *AgentHandler) Tick(w http.ResponseWriter, r *http.Request) {
 	expectedSecret := strings.TrimSpace(os.Getenv("SCHEDULER_SECRET"))
 	if expectedSecret == "" {
-		middleware.WriteError(w, http.StatusServiceUnavailable, model.ErrCodeInternalServerError, "SCHEDULER_SECRET が設定されていません。", nil)
+		middleware.WriteError(w, http.StatusServiceUnavailable, model.ErrCodeServiceUnavailable, "SCHEDULER_SECRET が設定されていません。", nil)
 		return
 	}
 	provided := strings.TrimSpace(r.Header.Get("X-Scheduler-Secret"))

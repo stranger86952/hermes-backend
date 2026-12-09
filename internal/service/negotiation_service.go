@@ -90,7 +90,7 @@ func (s *NegotiationService) ListMessages(ctx context.Context, threadID, viewerU
 	return res, nil
 }
 
-// SendMessage は交渉メッセージ／価格オファーを送信する。senderType は "user" または "agent"（Phase 5 拡張用）。
+// SendMessage は交渉メッセージ／価格オファーを送信する。senderType は "user" または "agent"（エージェントが送る場合は "agent"）。
 func (s *NegotiationService) SendMessage(
 	ctx context.Context,
 	threadID, senderID, senderType string,

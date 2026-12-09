@@ -404,7 +404,7 @@ func (s *ItemService) Create(ctx context.Context, sellerID string, req model.Cre
 	})
 	if err != nil {
 		if errors.Is(err, repository.ErrCategoryNotFound) {
-			return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeCategoryNotFound, "指定されたカテゴリが存在しません。", map[string]any{"categoryId": req.CategoryID})
+			return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeCategoryNotFound, "指定されたカテゴリが存在しません。", map[string]any{"categoryId": req.CategoryID})
 		}
 		return nil, model.WrapInternalError(err)
 	}
@@ -680,7 +680,7 @@ func (s *ItemService) Update(ctx context.Context, itemID, actorUserID string, re
 			return nil, model.NewAppError(http.StatusForbidden, model.ErrCodeForbidden, "この商品を編集する権限がありません。", nil)
 		}
 		if errors.Is(err, repository.ErrCategoryNotFound) {
-			return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeCategoryNotFound, "指定されたカテゴリが存在しません。", nil)
+			return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeCategoryNotFound, "指定されたカテゴリが存在しません。", nil)
 		}
 		return nil, model.WrapInternalError(err)
 	}

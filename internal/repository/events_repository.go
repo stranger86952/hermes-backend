@@ -1,4 +1,4 @@
-// File: internal/repository/phase6_repository.go
+// File: internal/repository/events_repository.go
 package repository
 
 import (
@@ -45,19 +45,19 @@ type ListWalletTransactionsRow struct {
 	CreatedAt time.Time
 }
 
-type Phase6Repository struct {
+type EventsRepository struct {
 	db *sql.DB
 }
 
-func NewPhase6Repository(db *sql.DB) *Phase6Repository {
-	return &Phase6Repository{db: db}
+func NewEventsRepository(db *sql.DB) *EventsRepository {
+	return &EventsRepository{db: db}
 }
 
 // ==========================================
 // ポイント・ウォレット取引履歴
 // ==========================================
 
-func (r *Phase6Repository) GetWalletBalanceAndPoints(ctx context.Context, userID string) (int, int, error) {
+func (r *EventsRepository) GetWalletBalanceAndPoints(ctx context.Context, userID string) (int, int, error) {
 	var balance, points int
 	err := r.db.QueryRowContext(
 		ctx,
@@ -73,7 +73,7 @@ func (r *Phase6Repository) GetWalletBalanceAndPoints(ctx context.Context, userID
 	return balance, points, nil
 }
 
-func (r *Phase6Repository) ListWalletTransactions(ctx context.Context, f ListWalletTransactionsFilter) ([]ListWalletTransactionsRow, error) {
+func (r *EventsRepository) ListWalletTransactions(ctx context.Context, f ListWalletTransactionsFilter) ([]ListWalletTransactionsRow, error) {
 	where := []string{"wt.user_id = ?"}
 	args := []any{f.UserID}
 
@@ -183,7 +183,7 @@ func walletReasonLabel(reason, currencyType string) string {
 // 新規ユーザー招待（Referrals）
 // ==========================================
 
-func (r *Phase6Repository) GetOrGenerateReferralSummary(ctx context.Context, userID string) (*model.ReferralSummaryResponse, error) {
+func (r *EventsRepository) GetOrGenerateReferralSummary(ctx context.Context, userID string) (*model.ReferralSummaryResponse, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin tx: %w", err)
@@ -326,7 +326,7 @@ func GenerateInviteCode(length int) (string, error) {
 // イベント（Events）
 // ==========================================
 
-func (r *Phase6Repository) ListEvents(ctx context.Context, activeOnly bool, now time.Time) ([]model.Event, error) {
+func (r *EventsRepository) ListEvents(ctx context.Context, activeOnly bool, now time.Time) ([]model.Event, error) {
 	nowUTC := now.UTC()
 	where := []string{"is_active = 1"}
 	args := make([]any, 0, 2)
@@ -377,7 +377,7 @@ func (r *Phase6Repository) ListEvents(ctx context.Context, activeOnly bool, now 
 	return events, nil
 }
 
-func (r *Phase6Repository) FindEventByID(ctx context.Context, eventID string, now time.Time) (*model.Event, error) {
+func (r *EventsRepository) FindEventByID(ctx context.Context, eventID string, now time.Time) (*model.Event, error) {
 	const query = `
 		SELECT
 			id,

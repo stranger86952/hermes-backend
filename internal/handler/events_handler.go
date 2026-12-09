@@ -1,4 +1,4 @@
-// File: internal/handler/phase6_handler.go
+// File: internal/handler/events_handler.go
 package handler
 
 import (
@@ -13,16 +13,16 @@ import (
 	"github.com/stranger86952/hermes-backend/internal/service"
 )
 
-type Phase6Handler struct {
-	svc *service.Phase6Service
+type EventsHandler struct {
+	svc *service.EventsService
 }
 
-func NewPhase6Handler(svc *service.Phase6Service) *Phase6Handler {
-	return &Phase6Handler{svc: svc}
+func NewEventsHandler(svc *service.EventsService) *EventsHandler {
+	return &EventsHandler{svc: svc}
 }
 
-// GetMyPoints は GET /api/v1/me/points を処理する。
-func (h *Phase6Handler) GetMyPoints(w http.ResponseWriter, r *http.Request) {
+// GetPointsSummary は GET /api/v1/me/points を処理する。
+func (h *EventsHandler) GetPointsSummary(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.UserIDFromContext(r.Context())
 	if !ok || userID == "" {
 		middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "認証が必要です。", nil)
@@ -41,7 +41,7 @@ func (h *Phase6Handler) GetMyPoints(w http.ResponseWriter, r *http.Request) {
 }
 
 // ListMyWalletTransactions は GET /api/v1/me/wallet-transactions を処理する。
-func (h *Phase6Handler) ListMyWalletTransactions(w http.ResponseWriter, r *http.Request) {
+func (h *EventsHandler) ListMyWalletTransactions(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.UserIDFromContext(r.Context())
 	if !ok || userID == "" {
 		middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "認証が必要です。", nil)
@@ -64,7 +64,7 @@ func (h *Phase6Handler) ListMyWalletTransactions(w http.ResponseWriter, r *http.
 }
 
 // GetMyReferrals は GET /api/v1/me/referrals（およびエイリアス GET /api/v1/me/invites）を処理する。
-func (h *Phase6Handler) GetMyReferrals(w http.ResponseWriter, r *http.Request) {
+func (h *EventsHandler) GetMyReferrals(w http.ResponseWriter, r *http.Request) {
 	userID, ok := middleware.UserIDFromContext(r.Context())
 	if !ok || userID == "" {
 		middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "認証が必要です。", nil)
@@ -80,7 +80,7 @@ func (h *Phase6Handler) GetMyReferrals(w http.ResponseWriter, r *http.Request) {
 }
 
 // ListEvents は GET /api/v1/events を処理する（公開エンドポイント）。
-func (h *Phase6Handler) ListEvents(w http.ResponseWriter, r *http.Request) {
+func (h *EventsHandler) ListEvents(w http.ResponseWriter, r *http.Request) {
 	activeOnly := false
 	rawActiveOnly := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("activeOnly")))
 	if rawActiveOnly == "true" || rawActiveOnly == "1" {
@@ -96,7 +96,7 @@ func (h *Phase6Handler) ListEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 // GetEventDetail は GET /api/v1/events/{eventId} を処理する（公開エンドポイント）。
-func (h *Phase6Handler) GetEventDetail(w http.ResponseWriter, r *http.Request) {
+func (h *EventsHandler) GetEventDetail(w http.ResponseWriter, r *http.Request) {
 	eventID := chi.URLParam(r, "eventId")
 	res, err := h.svc.GetEventDetail(r.Context(), eventID)
 	if err != nil {

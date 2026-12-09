@@ -1,4 +1,4 @@
-// File: internal/service/phase6_service.go
+// File: internal/service/events_service.go
 package service
 
 import (
@@ -19,15 +19,15 @@ const (
 	maxWalletTxLimit     = 50
 )
 
-type Phase6Service struct {
-	repo *repository.Phase6Repository
+type EventsService struct {
+	repo *repository.EventsRepository
 }
 
-func NewPhase6Service(repo *repository.Phase6Repository) *Phase6Service {
-	return &Phase6Service{repo: repo}
+func NewEventsService(repo *repository.EventsRepository) *EventsService {
+	return &EventsService{repo: repo}
 }
 
-func (s *Phase6Service) GetPointsSummary(ctx context.Context, userID string, limit int, cursorStr string) (*model.PointsSummaryResponse, error) {
+func (s *EventsService) GetPointsSummary(ctx context.Context, userID string, limit int, cursorStr string) (*model.PointsSummaryResponse, error) {
 	balance, points, err := s.repo.GetWalletBalanceAndPoints(ctx, userID)
 	if err != nil {
 		if errors.Is(err, repository.ErrUserNotFound) {
@@ -64,7 +64,7 @@ func (s *Phase6Service) GetPointsSummary(ctx context.Context, userID string, lim
 	}, nil
 }
 
-func (s *Phase6Service) ListWalletTransactions(ctx context.Context, userID, currencyType string, limit int, cursorStr string) (*model.WalletTransactionListResponse, error) {
+func (s *EventsService) ListWalletTransactions(ctx context.Context, userID, currencyType string, limit int, cursorStr string) (*model.WalletTransactionListResponse, error) {
 	ct := strings.ToLower(strings.TrimSpace(currencyType))
 	if ct != "" && ct != "all" && ct != "points" && ct != "balance" {
 		return nil, model.NewAppError(
@@ -128,7 +128,7 @@ func (s *Phase6Service) ListWalletTransactions(ctx context.Context, userID, curr
 	}, nil
 }
 
-func (s *Phase6Service) GetReferralSummary(ctx context.Context, userID string) (*model.ReferralSummaryResponse, error) {
+func (s *EventsService) GetReferralSummary(ctx context.Context, userID string) (*model.ReferralSummaryResponse, error) {
 	res, err := s.repo.GetOrGenerateReferralSummary(ctx, userID)
 	if err != nil {
 		if errors.Is(err, repository.ErrUserNotFound) {
@@ -139,7 +139,7 @@ func (s *Phase6Service) GetReferralSummary(ctx context.Context, userID string) (
 	return res, nil
 }
 
-func (s *Phase6Service) ListEvents(ctx context.Context, activeOnly bool) (*model.EventListResponse, error) {
+func (s *EventsService) ListEvents(ctx context.Context, activeOnly bool) (*model.EventListResponse, error) {
 	items, err := s.repo.ListEvents(ctx, activeOnly, time.Now().UTC())
 	if err != nil {
 		return nil, model.WrapInternalError(err)
@@ -149,7 +149,7 @@ func (s *Phase6Service) ListEvents(ctx context.Context, activeOnly bool) (*model
 	}, nil
 }
 
-func (s *Phase6Service) GetEventDetail(ctx context.Context, eventID string) (*model.Event, error) {
+func (s *EventsService) GetEventDetail(ctx context.Context, eventID string) (*model.Event, error) {
 	id := strings.TrimSpace(eventID)
 	if id == "" {
 		return nil, model.NewAppError(http.StatusBadRequest, model.ErrCodeValidationError, "eventId が指定されていません。", nil)

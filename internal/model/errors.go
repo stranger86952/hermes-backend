@@ -21,6 +21,7 @@ const (
 	ErrCodeSelfInviteNotAllowed      = "SELF_INVITE_NOT_ALLOWED"
 	ErrCodeInviteAlreadyApplied      = "INVITE_ALREADY_APPLIED"
 	ErrCodeInternalServerError       = "INTERNAL_SERVER_ERROR"
+	ErrCodeServiceUnavailable        = "SERVICE_UNAVAILABLE"
 	ErrCodeCategoryNotFound          = "CATEGORY_NOT_FOUND"
 	ErrCodeItemNotFound              = "ITEM_NOT_FOUND"
 	ErrCodeItemNotAvailable          = "ITEM_NOT_AVAILABLE"

@@ -1,4 +1,4 @@
-// File: internal/repository/phase7_pricing_test.go
+// File: internal/repository/pricing_test.go
 package repository
 
 import (

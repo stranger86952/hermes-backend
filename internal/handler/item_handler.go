@@ -212,20 +212,18 @@ func (h *ItemHandler) ClearSale(w http.ResponseWriter, r *http.Request) {
 }
 
 // Reindex は POST /api/v1/internal/search/reindex を処理する。
-// SCHEDULER_SECRET 設定時は X-Scheduler-Secret 一致を要求し、未設定のローカル環境では認証済みユーザーによる実行を許可する。
+// SCHEDULER_SECRET 未設定時は 503 で閉じ（Tick と同じ fail-closed）、
+// 設定時は X-Scheduler-Secret の一致を要求する。
 func (h *ItemHandler) Reindex(w http.ResponseWriter, r *http.Request) {
 	expectedSecret := strings.TrimSpace(os.Getenv("SCHEDULER_SECRET"))
-	if expectedSecret != "" {
-		provided := strings.TrimSpace(r.Header.Get("X-Scheduler-Secret"))
-		if subtle.ConstantTimeCompare([]byte(provided), []byte(expectedSecret)) != 1 {
-			middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "X-Scheduler-Secret が不正です。", nil)
-			return
-		}
-	} else {
-		if _, ok := middleware.UserIDFromContext(r.Context()); !ok {
-			middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "認証が必要です。", nil)
-			return
-		}
+	if expectedSecret == "" {
+		middleware.WriteError(w, http.StatusServiceUnavailable, model.ErrCodeServiceUnavailable, "SCHEDULER_SECRET が設定されていません。", nil)
+		return
+	}
+	provided := strings.TrimSpace(r.Header.Get("X-Scheduler-Secret"))
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(expectedSecret)) != 1 {
+		middleware.WriteError(w, http.StatusUnauthorized, model.ErrCodeUnauthorized, "X-Scheduler-Secret が不正です。", nil)
+		return
 	}
 
 	force := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("force")), "true")

@@ -1,4 +1,4 @@
-// File: internal/repository/phase6_logic_test.go
+// File: internal/repository/events_logic_test.go
 package repository
 
 import (

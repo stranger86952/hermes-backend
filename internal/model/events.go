@@ -1,4 +1,4 @@
-// File: internal/model/phase6.go
+// File: internal/model/events.go
 package model
 
 import "encoding/json"

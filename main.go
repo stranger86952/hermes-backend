@@ -29,18 +29,29 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
 	_ = godotenv.Load()
+
+	// シグナルは起動処理より前に受け付ける。起動中の SIGTERM でも
+	// defer した後片付け（DB クローズ等）が走るようにするため。
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	db, err := initDB()
 	if err != nil {
-		log.Fatalf("DB Connection Error: %v", err)
+		return fmt.Errorf("DB Connection Error: %w", err)
 	}
 	defer db.Close()
 
 	corsMW := middleware.NewCORSFromEnv()
 	authMW, err := middleware.NewAuthMiddlewareFromEnv()
 	if err != nil {
-		log.Fatalf("Auth Middleware Setup Error: %v", err)
+		return fmt.Errorf("Auth Middleware Setup Error: %w", err)
 	}
 
 	// 画像ストレージ（GCS_BUCKET_NAME があれば GCS、未設定なら ./uploads）
@@ -56,7 +67,7 @@ func main() {
 			strings.TrimSpace(os.Getenv("GCS_PUBLIC_BASE_URL")),
 		)
 		if gcsErr != nil {
-			log.Fatalf("GCS Storage Setup Error: %v", gcsErr)
+			return fmt.Errorf("GCS Storage Setup Error: %w", gcsErr)
 		}
 		defer gcsStorage.Close()
 		imageStorage = gcsStorage
@@ -64,7 +75,7 @@ func main() {
 	} else {
 		localStorage, err = repository.NewLocalImageStorage("./uploads", "/api/v1/uploads/files")
 		if err != nil {
-			log.Fatalf("Local Storage Setup Error: %v", err)
+			return fmt.Errorf("Local Storage Setup Error: %w", err)
 		}
 		imageStorage = localStorage
 		log.Println("ImageStorage: Local (./uploads)")
@@ -84,7 +95,7 @@ func main() {
 	negotiationRepo := repository.NewNegotiationRepository(db)
 	aiRepo := repository.NewAIRepository(db)
 	agentRepo := repository.NewAgentRepository(db)
-	phase6Repo := repository.NewPhase6Repository(db)
+	eventsRepo := repository.NewEventsRepository(db)
 	supportRepo := repository.NewSupportRepository(db)
 
 	// Services
@@ -108,7 +119,7 @@ func main() {
 		geminiClient,
 	)
 	aiService := service.NewAIService(aiRepo, geminiClient, itemService, engagementService, agentService)
-	phase6Service := service.NewPhase6Service(phase6Repo)
+	eventsService := service.NewEventsService(eventsRepo)
 	supportService := service.NewSupportService(supportRepo, notificationService)
 
 	// Handlers
@@ -122,7 +133,7 @@ func main() {
 	negotiationHandler := handler.NewNegotiationHandler(negotiationService)
 	aiHandler := handler.NewAIHandler(aiService)
 	agentHandler := handler.NewAgentHandler(agentService)
-	phase6Handler := handler.NewPhase6Handler(phase6Service)
+	eventsHandler := handler.NewEventsHandler(eventsService)
 	supportHandler := handler.NewSupportHandler(supportService)
 
 	// Router
@@ -145,7 +156,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
 		if err := db.PingContext(ctx); err != nil {
-			middleware.WriteError(w, http.StatusServiceUnavailable, model.ErrCodeInternalServerError, "データベースに接続できません。", nil)
+			middleware.WriteError(w, http.StatusServiceUnavailable, model.ErrCodeServiceUnavailable, "データベースに接続できません。", nil)
 			return
 		}
 		middleware.WriteJSON(w, http.StatusOK, map[string]any{"status": "ok"})
@@ -163,9 +174,9 @@ func main() {
 		r.Get("/uploads/files/{filename}", uploadHandler.ServeLocalFile)
 		r.Get("/items/{itemId}/comments", socialHandler.ListComments)
 
-		// Phase 6: イベント（公開）
-		r.Get("/events", phase6Handler.ListEvents)
-		r.Get("/events/{eventId}", phase6Handler.GetEventDetail)
+		// イベント（公開）
+		r.Get("/events", eventsHandler.ListEvents)
+		r.Get("/events/{eventId}", eventsHandler.GetEventDetail)
 
 		// 任意認証エンドポイント
 		r.With(authMW.OptionalAuth).Get("/items", itemHandler.List)
@@ -179,19 +190,19 @@ func main() {
 		r.Group(func(r chi.Router) {
 			r.Use(authMW.RequireAuth)
 
-			// Phase 0-1: 認証・プロフィール・画像アップロード
+			// 認証・プロフィール・画像アップロード
 			r.Post("/auth/logout", authHandler.Logout)
 			r.Get("/me", userHandler.GetMe)
 			r.Patch("/me/profile", userHandler.UpdateMyProfile)
 			r.Post("/uploads/images", uploadHandler.UploadImage)
 
-			// Phase 6: ポイント・ウォレット履歴・招待コード・購入プレビュー
-			r.Get("/me/points", phase6Handler.GetMyPoints)
-			r.Get("/me/wallet-transactions", phase6Handler.ListMyWalletTransactions)
-			r.Get("/me/referrals", phase6Handler.GetMyReferrals)
+			// ポイント・ウォレット履歴・招待コード・購入プレビュー
+			r.Get("/me/points", eventsHandler.GetPointsSummary)
+			r.Get("/me/wallet-transactions", eventsHandler.ListMyWalletTransactions)
+			r.Get("/me/referrals", eventsHandler.GetMyReferrals)
 			r.Post("/orders/preview", orderHandler.Preview)
 
-			// Phase 2 & 7: 商品・出品者セール・取引・評価
+			// 商品・出品者セール・取引・評価
 			r.Post("/items", itemHandler.Create)
 			r.Patch("/items/{itemId}", itemHandler.Update)
 			r.Delete("/items/{itemId}", itemHandler.Delete)
@@ -204,7 +215,7 @@ func main() {
 			r.Patch("/orders/{orderId}/status", orderHandler.UpdateStatus)
 			r.Post("/orders/{orderId}/reviews", orderHandler.CreateReview)
 
-			// Phase 3: コメント・いいね・ウィッシュリスト・交渉・通知
+			// コメント・いいね・ウィッシュリスト・交渉・通知
 			r.Post("/items/{itemId}/comments", socialHandler.CreateComment)
 			r.Post("/items/{itemId}/like", socialHandler.LikeItem)
 			r.Delete("/items/{itemId}/like", socialHandler.UnlikeItem)
@@ -223,7 +234,7 @@ func main() {
 			r.Get("/notifications", socialHandler.ListNotifications)
 			r.Patch("/notifications/{notificationId}/read", socialHandler.MarkNotificationRead)
 
-			// Phase 4: AI単一窓口・サイズ推定・AI設定
+			// AI単一窓口・サイズ推定・AI設定
 			r.Get("/ai/settings", aiHandler.GetSettings)
 			r.Patch("/ai/settings", aiHandler.UpdateSettings)
 			r.Get("/ai/sessions", aiHandler.ListSessions)
@@ -231,7 +242,7 @@ func main() {
 			r.Post("/ai/estimate-size", aiHandler.EstimateSize)
 			r.Post("/ai/chat", aiHandler.Chat)
 
-			// Phase 5: 自律エージェント
+			// 自律エージェント
 			r.Get("/agents/tasks", agentHandler.ListTasks)
 			r.Post("/agents/tasks", agentHandler.CreateTask)
 			r.Patch("/agents/tasks/{taskId}", agentHandler.UpdateTask)
@@ -239,7 +250,7 @@ func main() {
 			r.Get("/agents/tasks/{taskId}/logs", agentHandler.ListLogs)
 			r.Post("/agents/tasks/{taskId}/run", agentHandler.RunTask)
 
-			// Phase 7: 運営への連絡（SSOT /support/tickets 正本 + /support/inquiries エイリアス）
+			// 運営への連絡（/support/tickets が正本、/support/inquiries はエイリアス）
 			r.Post("/support/tickets", supportHandler.CreateTicket)
 			r.Get("/support/tickets", supportHandler.ListTickets)
 			r.Get("/support/tickets/{ticketId}", supportHandler.GetTicketDetail)
@@ -274,30 +285,35 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	serverErr := make(chan error, 1)
 	go func() {
 		log.Printf("Hermes backend listening on :%s", port)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("HTTP server error: %v", err)
-		}
+		serverErr <- srv.ListenAndServe()
 	}()
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
+	select {
+	case <-ctx.Done():
+	case err := <-serverErr:
+		if err != nil && err != http.ErrServerClosed {
+			return fmt.Errorf("HTTP server error: %w", err)
+		}
+		return nil
+	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("Graceful shutdown error: %v", err)
 	}
+	return nil
 }
 
 func initDB() (*sql.DB, error) {
-	dbUser := getEnvFirst("MYSQL_USER")
-	dbPwd := getEnvFirst("MYSQL_PWD")
-	dbName := getEnvFirst("MYSQL_DATABASE")
-	dbHost := getEnvFirst("MYSQL_HOST")
-	dbPort := getEnvFirst("MYSQL_PORT")
+	dbUser := getEnv("MYSQL_USER")
+	dbPwd := getEnv("MYSQL_PWD")
+	dbName := getEnv("MYSQL_DATABASE")
+	dbHost := getEnv("MYSQL_HOST")
+	dbPort := getEnv("MYSQL_PORT")
 	instanceConnectionName := strings.TrimSpace(os.Getenv("INSTANCE_CONNECTION_NAME"))
 
 	if dbPort == "" {
@@ -347,13 +363,9 @@ func initDB() (*sql.DB, error) {
 	return db, nil
 }
 
-func getEnvFirst(keys ...string) string {
-	for _, k := range keys {
-		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-			return v
-		}
-	}
-	return ""
+// getEnv は環境変数を前後の空白を取り除いて返す（未設定なら空文字列）。
+func getEnv(key string) string {
+	return strings.TrimSpace(os.Getenv(key))
 }
 
 func registerCustomTLSIfPresent() (bool, error) {
