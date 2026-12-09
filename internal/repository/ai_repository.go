@@ -248,6 +248,25 @@ func (r *AIRepository) ListSessionsByUser(ctx context.Context, userID string, li
 // ai_messages
 // ==========================================
 
+func (r *AIRepository) DeleteSession(ctx context.Context, sessionID, userID string) error {
+	res, err := r.db.ExecContext(
+		ctx,
+		`DELETE FROM ai_sessions WHERE id = ? AND user_id = ?`,
+		sessionID, userID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete ai_session: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("delete ai_session rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrAISessionNotFound
+	}
+	return nil
+}
+
 func (r *AIRepository) CreateMessage(ctx context.Context, p CreateAIMessageParams) error {
 	var (
 		imagesJSON    any = nil

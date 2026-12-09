@@ -173,6 +173,19 @@ func (s *AIService) ListSessions(ctx context.Context, userID string) (*model.AIS
 	return &model.AISessionListResponse{Items: items}, nil
 }
 
+func (s *AIService) DeleteSession(ctx context.Context, sessionID, userID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return model.NewAppError(http.StatusNotFound, model.ErrCodeAISessionNotFound, "AIチャットセッションが見つかりません。", nil)
+	}
+	if err := s.aiRepo.DeleteSession(ctx, sessionID, userID); err != nil {
+		if errors.Is(err, repository.ErrAISessionNotFound) {
+			return model.NewAppError(http.StatusNotFound, model.ErrCodeAISessionNotFound, "AIチャットセッションが見つかりません。", nil)
+		}
+		return model.WrapInternalError(err)
+	}
+	return nil
+}
+
 func (s *AIService) ListSessionMessages(ctx context.Context, sessionID, userID string) (*model.AIMessageListResponse, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return nil, model.NewAppError(http.StatusNotFound, model.ErrCodeAISessionNotFound, "AIチャットセッションが見つかりません。", nil)
@@ -646,7 +659,7 @@ func buildChatSystemInstruction(
 - ポイントと招待: 残高・ポイントの履歴、招待の状況の確認
 - 自律エージェント: 条件を登録しておくと、定期的に商品を探す探索タスク
 - サポート: 運営への問い合わせ
-- この AI 窓口: 上記の案内と、操作のお手伝い
+- この AI 窓口: 上記の案内と操作のお手伝い、会話画面の全画面表示と通常表示の切り替え
 
 一覧にない機能について聞かれたら「Hermes にはその機能はありません」と答えること。
 一般的なフリマアプリの知識で、機能や仕様を補って案内してはいけません。
@@ -662,6 +675,7 @@ func buildChatSystemInstruction(
 # ツールの使い分け
 - 出品の相談で画像URLが添付されていたら、prepare_listing_draft で下書きとサイズ推定を用意すること。
 - 「今の商品のサイズを比較して」「A4ノートと比べて」のような依頼では、open_size_compare を使うこと。
+- 「大きく表示して」「全画面で見せて」「元の大きさに戻して」のような依頼では、set_assistant_display を使うこと。
 - 閲覧中の商品について答えるときは、対話で与えられた価格・寸法・状態だけを根拠にすること。寸法が与えられていない商品は「サイズが登録されていません」と答え、サイズ比較の利用を提案すること。推定値を述べるときは、推定であることを明示すること。
 
 # 画面移動先の目安（navigate_page の path 選択基準）
@@ -748,6 +762,17 @@ func buildChatTools() []ai.Tool {
 					},
 				},
 				{
+					Name:        "set_assistant_display",
+					Description: "アシスタントの会話画面の表示方法を切り替える。「大きく表示して」「全画面で見せて」と頼まれたら full、「元に戻して」と頼まれたら panel を指定する。",
+					Parameters: map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"mode": map[string]any{"type": "STRING", "enum": []string{"full", "panel"}, "description": "full=全画面表示, panel=通常表示"},
+						},
+						"required": []string{"mode"},
+					},
+				},
+				{
 					Name:        "open_size_compare",
 					Description: "商品の実寸サイズを身近な日用品（A4ノート・500mlペットボトル・スマートフォン等）と並べて視覚比較する画面を開く。",
 					Parameters: map[string]any{
@@ -830,6 +855,8 @@ func (s *AIService) executeTool(ctx context.Context, ec *toolExecContext, name s
 		return s.toolSearchItems(ctx, ec, args)
 	case "navigate_page":
 		return s.toolNavigatePage(args)
+	case "set_assistant_display":
+		return s.toolSetAssistantDisplay(args)
 	case "open_size_compare":
 		return s.toolOpenSizeCompare(ctx, ec, args)
 	case "prepare_listing_draft":
@@ -951,6 +978,27 @@ func (s *AIService) toolSearchItems(ctx context.Context, ec *toolExecContext, ar
 		"totalShown": len(listResp.Items),
 		"topItems":   summaries,
 	}, actions
+}
+
+func (s *AIService) toolSetAssistantDisplay(args map[string]any) (map[string]any, []model.UIAction) {
+	mode := strings.TrimSpace(getArgString(args, "mode"))
+	var announcement string
+	switch mode {
+	case "full":
+		announcement = "会話画面を全画面表示に切り替えました"
+	case "panel":
+		announcement = "会話画面を通常表示に戻しました"
+	default:
+		return map[string]any{"error": "表示モードが無効です。"}, nil
+	}
+	return map[string]any{"displayMode": mode}, []model.UIAction{
+		{
+			Type:          "SET_ASSISTANT_DISPLAY",
+			ExecutionMode: "auto",
+			Announcement:  announcement,
+			Payload:       map[string]any{"mode": mode},
+		},
+	}
 }
 
 func (s *AIService) toolNavigatePage(args map[string]any) (map[string]any, []model.UIAction) {
