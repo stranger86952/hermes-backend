@@ -424,7 +424,7 @@ func (s *AgentService) ExecuteTask(ctx context.Context, taskID string) (*model.A
 			})
 			titles = append(titles, fmt.Sprintf("「%s」(¥%d)", it.Title, it.EffectivePrice))
 		}
-		linkURL := "/items/" + searchResp.Items[0].ID
+		linkURL := "/agents"
 		summary = fmt.Sprintf("「%s」に一致する商品を%d件発見し通知しました。", task.Name, len(searchResp.Items))
 		s.notifySvc.NotifyBestEffort(ctx, CreateNotificationInput{
 			UserID:           task.UserID,
